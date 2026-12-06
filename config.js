@@ -39,4 +39,4 @@ window.MASNAPLO_GOOGLE_CLIENT_ID = "";
   Kulcspár létrehozása, és a „Kulcspár” oszlopban lévő hosszú szöveg jön ide. Amíg üres, az emlékeztető nem látszik
   az appban, minden más működik. A kiküldéshez a GitHubon is kell egy beállítás: README „Emlékeztetők beállítása”.
 */
-window.MASNAPLO_VAPID_KEY = "";
+window.MASNAPLO_VAPID_KEY = "BE4zfzb3K44aWUnhrn6GlTzTkHAo1prUwCcfg3Sg4LoCGIGecoXCncSA7rofM7XW3Gv2yDymA5-6F_ZQ0g-Zxl0";

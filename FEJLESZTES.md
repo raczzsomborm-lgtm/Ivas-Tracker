@@ -63,9 +63,9 @@ Ez a fájl minden eddigi döntést és a következő fejlesztési ütemek tervé
   másolata `tools/emlekezteto/emlekezteto.yml` is (a felhasználó gépén a `.github` mappába a távoli eszközök nem
   írhatnak, és a GitHub webes feltöltése sem viszi mindig): GitHubon „Create new file” → `.github/workflows/emlekezteto.yml`.
   Ha a munkafolyamatot módosítod, mindkét helyen frissítsd (a t19 ellenőrzi, hogy egyeznek).
-- `config.js` v17: `MASNAPLO_VAPID_KEY` – a Firebase webes értesítési kulcsa (nyilvános). **Még üres**: a felhasználónak
-  kell létrehoznia (README „Emlékeztetők beállítása”); ha megadja, ide az ő kulcsa kerüljön. Amíg üres, az emlékeztető
-  nem látszik (a tulajdonos a Profilban figyelmeztetést lát).
+- `config.js` v17: `MASNAPLO_VAPID_KEY` – a Firebase webes értesítési kulcsa (nyilvános), **ki van töltve** a felhasználó
+  ivas-tracker projektjének kulcsával (Cloud Messaging → Web Push certificates). Ha üres, az emlékeztető nem látszik
+  (a tulajdonos a Profilban figyelmeztetést lát). A tesztek a saját hamis kulcsukat teszik be (`testConfig({vapid})`).
 - `manifest.webmanifest`, `icons/masnaplo-*.png`, `icons/kocsma/*.svg` (a 10 kocsma-profilkép; azonosítójuk `01`…`10`, `KICONS`).
 
 ### Adatmodell (Firestore)

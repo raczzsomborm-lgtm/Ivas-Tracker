@@ -9,7 +9,8 @@ A barátok kocsmákba (állandó baráti társaságokba) gyűlnek: közös chat,
 - `index.html`, `app.js`: maga az app (felület és logika)
 - `backend.js`: a Firebase kapcsolat (fiókok és adatbázis)
 - `config.js`: a Firebase projekted adatai (ivas-tracker), az üzemeltető neve és elérhetősége (Rácz Zsombor Marcell,
-  racz.zsomborm@gmail.com) és a tulajdonos UID-ja (`3hTaBCw1TYdBJt4mfVm3w0mEm7y1`) – minden ki van töltve, feltölthető
+  racz.zsomborm@gmail.com), a tulajdonos UID-ja (`3hTaBCw1TYdBJt4mfVm3w0mEm7y1`) és az emlékeztetők webes értesítési
+  kulcsa – minden ki van töltve, feltölthető
 - `firestore.rules`: az adatbázis szabályai, ezt a Firebase konzolba kell bemásolni (a tulajdonos UID-ja már benne van)
 - `manifest.webmanifest`, `sw.js`, `icons/`: ettől települ appként a telefonra
 - `tools/emlekezteto/` és `.github/workflows/emlekezteto.yml`: a bulik előtti emlékeztetőket kiküldő program, amit a
@@ -57,6 +58,7 @@ adataidat tartalmazza: UID `3hTaBCw1TYdBJt4mfVm3w0mEm7y1`, név Rácz Zsombor Ma
    **Cloud Messaging** fül → lent a **Webes konfiguráció** résznél **Web Push-tanúsítványok** → **Kulcspár
    létrehozása** (Generate key pair). A „Kulcspár” oszlopban megjelenő hosszú szöveget másold be a `config.js` végén:
    `window.MASNAPLO_VAPID_KEY = "ide";`, és töltsd fel a `config.js`-t. Ez a kulcs nem titkos (az appban mindenki látja).
+   **Kész:** a `config.js`-ben már benne van az ivas-tracker kulcsa.
    Ha a Cloud Messaging fülön azt látod, hogy a „Firebase Cloud Messaging API (V1)” ki van kapcsolva, kapcsold be
    (újabb projektekben alapból be van).
 2. **Szolgáltatásfiók-kulcs (Firebase):** ugyanott a **Szolgáltatásfiókok** (Service accounts) fül → Firebase Admin
