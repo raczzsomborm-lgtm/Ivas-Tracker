@@ -12,6 +12,8 @@ A barátok kocsmákba (állandó baráti társaságokba) gyűlnek: közös chat,
   racz.zsomborm@gmail.com) és a tulajdonos UID-ja (`3hTaBCw1TYdBJt4mfVm3w0mEm7y1`) – minden ki van töltve, feltölthető
 - `firestore.rules`: az adatbázis szabályai, ezt a Firebase konzolba kell bemásolni (a tulajdonos UID-ja már benne van)
 - `manifest.webmanifest`, `sw.js`, `icons/`: ettől települ appként a telefonra
+- `tools/emlekezteto/` és `.github/workflows/emlekezteto.yml`: a bulik előtti emlékeztetőket kiküldő program, amit a
+  GitHub 10 percenként futtat (v17; beállítás lent, az „Emlékeztetők beállítása” részben)
 
 ## A saját adataid már benne vannak
 
@@ -19,6 +21,204 @@ A csomagban a `firestore.rules` (`ownerUid()`) és a `config.js` (`MASNAPLO_OWNE
 adataidat tartalmazza: UID `3hTaBCw1TYdBJt4mfVm3w0mEm7y1`, név Rácz Zsombor Marcell, elérhetőség racz.zsomborm@gmail.com.
 Így a szabályokat szerkesztés nélkül, egészben bemásolhatod és Publish-olhatod, a `config.js`-t pedig nyugodtan feltöltheted.
 (A lenti, régebbi frissítési lépésekben szereplő „írd vissza a UID-odat” és „a `config.js`-t ne töltsd fel” már nem kell.)
+
+## Frissítés: emlékeztető a bulik előtt (v17)
+
+- **Mit tud:** aki bekapcsolja, a telefonjára értesítést kap azokról a bulikról, amelyekre jön, **30 perccel, 1 órával
+  vagy 2 órával a kezdés előtt** (telefononként választható), akkor is, ha az app be van zárva. Az értesítés szövege:
+  „Péntek esti – hamarosan kezdődik”, „Kezdés: 20:00 (1 óra múlva) · Pötyi bár”. Rákoppintva megnyílik az app: a buli
+  lapja, vagy ha a buli már ma van, a csatlakozás.
+- **Hol kapcsolható be:** Profil → Beállítások → **Emlékeztető a bulik előtt** (Ki / 30 perc / 1 óra / 2 óra), vagy a
+  buli lapján, miután „Jövök”-et nyomtál: **Emlékeztető 1 órával a kezdés előtt**. Az első bekapcsoláskor a telefon
+  engedélyt kér az értesítésekhez. Alapból ki van kapcsolva.
+- **Mikor jön:** a kiküldő program 10 percenként fut, ezért az értesítés pár perc késéssel jöhet (ha a GitHub terhelt,
+  ritkán 15–30 perccel is). A kezdés után már nem küld. Ha a bejelentő módosítja a kezdést, az új időponthoz igazodik
+  (és ha a régire már kiment, az újra is küld). Ha lemondják a bulit, vagy „Mégsem jövök”-et nyomsz, nem jön.
+- **Telefonok:** Androidon Chrome-ban (és a telepített appban) működik. **iPhone-on csak iOS 16.4-től, és csak a
+  Főképernyőhöz adott appban** (Safari fülön nem); ezt az app is kiírja. Az akkumulátorkímélő mód késleltetheti.
+- Kikapcsoláskor és kijelentkezéskor a telefon azonosítója törlődik; ha a fióknak már egy telefonon sincs bekapcsolva,
+  az emlékeztetők is. Fióktörléskor minden emlékeztetős adat törlődik.
+- A tájékoztató bővült (az emlékeztetők adatai, a Firebase Cloud Messaging és a GitHub mint adatfeldolgozó), ezért
+  mindenki egyszer újra elfogadja a feltételeket.
+- **Amíg nem állítod be (lent), semmi nem változik:** az emlékeztető nem látszik a felhasználóknak, a Profilban csak te
+  (tulajdonos) látsz egy figyelmeztetést.
+
+### Mit és hol cserélj le
+
+1. **Firebase → Firestore → Rules:** az új `firestore.rules` teljes tartalma, **Publish** (új: `pushTokens` és
+   `reminders`). Ha a v16-ot még nem töltötted fel, ez azt is tartalmazza.
+2. **GitHub → Add file → Upload files:** `index.html`, `app.js`, `backend.js`, `sw.js`, `config.js`, `README.md`,
+   `FEJLESZTES.md`, majd **Commit changes**. Az app a következő megnyitáskor frissül (v17).
+3. Ha az emlékeztetőt használni szeretnéd: **Emlékeztetők beállítása** (alább).
+
+### Emlékeztetők beállítása (egyszer kell, kb. 10 perc)
+
+1. **Webes értesítési kulcs (Firebase):** Firebase konzol → `ivas-tracker` → fogaskerék → **Projektbeállítások** →
+   **Cloud Messaging** fül → lent a **Webes konfiguráció** résznél **Web Push-tanúsítványok** → **Kulcspár
+   létrehozása** (Generate key pair). A „Kulcspár” oszlopban megjelenő hosszú szöveget másold be a `config.js` végén:
+   `window.MASNAPLO_VAPID_KEY = "ide";`, és töltsd fel a `config.js`-t. Ez a kulcs nem titkos (az appban mindenki látja).
+   Ha a Cloud Messaging fülön azt látod, hogy a „Firebase Cloud Messaging API (V1)” ki van kapcsolva, kapcsold be
+   (újabb projektekben alapból be van).
+2. **Szolgáltatásfiók-kulcs (Firebase):** ugyanott a **Szolgáltatásfiókok** (Service accounts) fül → Firebase Admin
+   SDK → **Új privát kulcs létrehozása** → letöltődik egy `.json` fájl. **Ez titkos:** teljes hozzáférést ad az
+   adatbázisodhoz, ezért ne töltsd fel a repóba, és ne küldd el senkinek (nekem se).
+3. **GitHub-titok:** a repóban (Ivas Tracker) **Settings** → **Secrets and variables** → **Actions** → **New repository
+   secret**. Name: `FIREBASE_SERVICE_ACCOUNT`, Secret: a letöltött `.json` fájl teljes tartalma (Jegyzettömbbel
+   megnyitva, Ctrl+A, Ctrl+C). **Add secret**. Utána a `.json` fájlt töröld a gépedről (bármikor kérhetsz újat).
+4. **A kiküldő program:** GitHub → **Add file → Upload files** → húzd be a `tools` mappát (a projekt mappájából),
+   **Commit changes**. Utána **Add file → Create new file**, a név mezőbe írd be: `.github/workflows/emlekezteto.yml`
+   (a perjelek mappákat csinálnak), a tartalom mezőbe másold be a `tools/emlekezteto/emlekezteto.yml` fájl teljes
+   tartalmát (Jegyzettömbbel megnyitva), **Commit changes**. (A pont kezdetű `.github` mappát a feltöltés nem mindig
+   viszi, ezért így biztos; a `masnaplo.zip`-ben a `.github/workflows/emlekezteto.yml` is megvan.)
+5. **Próba:** a repó **Actions** fülén (ha kéri, engedélyezd a munkafolyamatokat) → **Buli-emlékeztetők** → **Run
+   workflow**. Kb. fél perc múlva zöld pipa, a „Emlékeztetők kiküldése” lépés naplójában: `Kész: {"checked":…}`.
+   Piros X esetén ugyanott van a hibaüzenet (pl. hibásan bemásolt titok).
+6. Kipróbálás a telefonon: kapcsold be az emlékeztetőt, jelents be egy bulit 30–60 perccel későbbre, és várd meg.
+
+Jó tudni:
+- Nyilvános repóban a GitHub Actions ingyenes. Privát repóban havi 2000 perc ingyenes, a 10 percenkénti futás ennél
+  több; ilyenkor a `.github/workflows/emlekezteto.yml`-ben a `cron` sort írd át erre: `"3,33 * * * *"` (félóránként).
+- Ha a repóban 60 napig semmi nem változik, a GitHub leállítja az ütemezett futtatást (e-mailt küld róla); az
+  Actions fülön egy gombbal visszakapcsolható.
+- A Firebase Cloud Messaging ingyenes; a program olvasásai naponta pár ezer, bőven belefér az ingyenes keretbe.
+
+## Frissítés: kezdési időpont, térkép link, Apple Naptár, bármennyire előre (v16)
+
+- **Kezdési időpont:** a buli bejelentésénél (és módosításánál) új **Kezdés** mező. Alapból **06:00** van benne; ha
+  üresen hagyod, akkor is 06:00 lesz (a bulinap kezdete). A 6 óra előtti időpont az első nap utáni éjszakát jelenti,
+  mert a bulinap reggel 6-tól másnap reggel 6-ig tart: péntekre beírt 01:30 = szombat hajnali fél kettő, és a
+  felületen „éjjel 01:30”-ként látszik. A kezdés látszik a buli lapján, a kocsma bejelentett bulijainál, a naptárban
+  (a Közelgőben és a napi listában), a meghívó kártyán, a barátválasztón, a „Holnap” és a „Ma” kártyán, és a linkkel
+  küldött meghívó szövegében. Több napos bulinál az első nap mellett áll („péntek · 20:00 – vasárnap”).
+- **A napod a kezdéskor kerül a buliba:** eddig reggel 6-kor indult annak, aki jön; mostantól a kezdéskor (ha az app
+  nyitva van, legfeljebb fél percen belül, különben a következő megnyitáskor). A több napos buli további napjain
+  továbbra is reggel 6-tól. A kezdés előtt a Kocsma fülön a „Ma van a buli, amire jössz” kártya kiírja a kezdést, és
+  a **Csatlakozom** gombbal bármikor előbb is beléphetsz.
+- **Módosítás:** ha a bejelentő megváltoztatja a kezdést, a kocsmás bulira jelentkezők naptára magától, a linkes bulira
+  jelentkezőké és a meghívottaké a következő megnyitáskor igazodik (mint a napoknál és a helyszínnél).
+- **Megnyitás a térképen:** a helyszín mellett (a buli lapján és a saját eseménynél) egy link, ami a Google Térképet
+  nyitja meg a helyszín szövegével (telefonon a Térkép appban). Engedély nem kell hozzá, a helyedet az app nem kéri.
+- **Apple Naptárba (.ics):** a buli lapján a Google Naptár gomb mellett. Naptárfájlt ment a telefonra (név, kezdés, a
+  bulinap vége, helyszín, meghívó link); iPhone-on a letöltött fájlra koppintva **Hozzáadás** a Naptárba, de az Outlook
+  és a Google Naptár is megnyitja. A fájl nem megy át szerveren.
+- **Google Naptár gomb időponttal:** eddig egész napos eseményt töltött ki; mostantól a kezdéstől az utolsó bulinap
+  végéig (másnap reggel 6-ig) tartó eseményt.
+- **Bármennyire előre:** az egyéves korlát megszűnt, a bulit akárhány évre előre be lehet jelenteni (a 14 nap továbbra
+  is a buli *hossza*). A Közelgő lista a bulikat időbeli korlát nélkül mutatja (legfeljebb 10 sort).
+- A régi, kezdés nélkül bejelentett bulik 06:00-s kezdéssel látszanak és működnek.
+- A tájékoztató bővült (kezdési időpont, térkép link, Apple Naptár fájl), ezért mindenki egyszer újra elfogadja a
+  feltételeket.
+
+### Mit és hol cserélj le
+
+Ha a v14-et vagy a v15-öt még nem töltötted fel, elég ez a lépés (azok lépései is benne vannak):
+
+1. **Firebase → Firestore → Rules:** az új `firestore.rules` teljes tartalma, **Publish**. Új benne a kezdési időpont
+   (`time`, „óó:pp”) a bulinál, a kocsmai bejelentésnél és a meghívónál. **Ezt tedd meg előbb**, mert a régi
+   szabályok az új app bejelentéseit elutasítanák.
+2. **GitHub → Add file → Upload files:** `index.html`, `app.js`, `backend.js`, `sw.js`, `README.md`, `FEJLESZTES.md`
+   (és ha a v15-öt még nem töltötted fel, a `config.js`-t is), majd **Commit changes**. Az app a következő megnyitáskor
+   frissül (v16).
+
+## Frissítés: bulimeghívó barátoknak, helyszín, „Holnap”, Google Naptár gomb, egy évre előre (v15)
+
+*(A v16-tól nincs egyéves korlát, és a bulinak kezdési időpontja is van; lásd fent.)*
+
+- **Egy évre előre:** bulit legfeljebb egy évre előre lehet bejelenteni (a dátumválasztó sem enged tovább). A 14 nap a
+  buli *hossza* (több napos bulinál az első és az utolsó nap között legfeljebb 14 nap), nem az, hogy mennyire előre.
+  A Naptár „Közelgő” listája a bulikat (amire jössz, bejelentések, meghívók) egy évre előre mutatja, az eseményeket
+  továbbra is két hónapra.
+- **Helyszín:** a bejelentésnél (és a saját eseménynél is) megadható, legfeljebb 100 karakter. Látszik a buli lapján, a
+  naptárban, a kocsma bejelentett bulijainál, a meghívóban és a meghívó linkkel küldött szövegben. A bejelentő
+  módosíthatja vagy törölheti; aki jön, annak a naptárában is frissül. (A térképen a 3. ütemben jelenhet meg.)
+- **Barát meghívása:** egy bejelentett buli lapján **Barát meghívása** → a barátaid listája → **Meghívom**. A barátod a
+  Kocsma fülön egy **Bulimeghívó** kártyán (Megnézem / ×) és a naptárában is látja, a Naptár gombon pötty jelzi. A buli
+  lapján **Jövök** vagy **Nem megyek**; bármelyikkel a meghívó eltűnik. Egy barát több bulira is meghívhat. Ha a bulit
+  lemondják, a meghívó a következő megnyitáskor eltűnik („Elmaradt”).
+- **„Holnap” kártya** a Kocsma fülön: ha holnap kezdődik egy buli, amire jössz (Google Naptárba gombbal), vagy a
+  kocsmádban be van jelentve egy holnapi buli (Jövök gombbal).
+- **Hozzáadás a Google Naptárhoz:** a bejelentett buli lapján egy gomb, ami a Google Naptárt nyitja meg kitöltve (név,
+  egész napos napok, helyszín, a meghívó link). Ehhez nem kell semmilyen Google-beállítás vagy engedély.
+- A tájékoztató bővült (helyszín, bulimeghívók, a Google Naptár gomb), ezért mindenki egyszer újra elfogadja a
+  feltételeket.
+- Javítás: ha a tulajdonos (te) töröl egy kocsmát, mostantól előbb maga a kocsma törlődik, utána a tagok és az üzenetek.
+  Eddig ritkán előfordult, hogy az alapító appja a törlés közben visszaírta a tagságát (egy árva tagsági bejegyzés
+  maradt a törölt kocsma alatt).
+
+### Mit és hol cserélj le
+
+Ha a v14-et még nem töltötted fel, elég ez a lépés (a v14 lépései is benne vannak):
+
+1. **Firebase → Firestore → Rules:** az új `firestore.rules` teljes tartalma, **Publish**. Új benne a bulimeghívók
+   (`users/{uid}/pinvites`) szabálya és a helyszín mező.
+2. **GitHub → Add file → Upload files:** `index.html`, `app.js`, `backend.js`, `config.js`, `sw.js`, `README.md`,
+   `FEJLESZTES.md`, majd **Commit changes**. Az app a következő megnyitáskor frissül (v15).
+
+## Frissítés: Naptár és a telefon vissza gombja (v14, 2. ütem)
+
+- **Naptár fül** (eddig „hamarosan”): havi nézet (a napokon pöttyök: esemény, buli amire jössz, bejelentett buli a
+  kocsmádban, napi napló) és heti nézet. Egy napra koppintva alatta látszik, mi van aznap; a **Közelgő** lista a
+  következő két hónapot mutatja.
+  - **+ Esemény:** saját esemény (megnevezés, nap, időpont, több napos is lehet, megjegyzés). Csak te látod;
+    szerkeszthető, törölhető.
+  - **Buli bejelentése:** előre, egy napra vagy több napra (legfeljebb 14). Bejelentheted **egy kocsmádban** (a tagok a
+    Kocsma fülön és a naptárukban látják, és egy koppintással jelzik: **Jövök**), vagy **kocsma nélkül**, és a
+    **Meghívás linkkel** gombbal küldöd el (v15-től barátot egy koppintással is meghívhatsz). Aki a linket megnyitja, a
+    bejelentést látja (Jövök), nem a csatlakozást.
+    A bejelentő módosíthatja (név, napok) vagy **lemondhatja**; a kocsma alapítója törölheti a bejelentést a kocsmából.
+  - **Reggel 6-kor indul:** aki jelezte, hogy jön, annak a buli első napján (és több napos bulinál minden napján) hajnali
+    6 után a napja magától a bulihoz kerül, amikor megnyitja az appot (vagy ha nyitva van, fél percen belül), és erről
+    értesítést lát. Ha aznap már másik buliban van, nem írja felül: a Kocsma fülön felajánlja („Csatlakozom”). Ha valaki
+    utána kilép a buliból, aznap nem rakja vissza. Push-értesítés (zárt appnál) szerver nélkül nem lehetséges.
+  - **Kocsma fül:** új **Bejelentett bulik** rész (Bejelentés gomb, a közelgő bulik, ki hány jön, Jövök/Jössz), és ha
+    ma van egy bejelentett buli, egy kártya „Csatlakozom” gombbal. A Naptár gombon narancs pötty jelzi az új bejelentést.
+  - **Google Naptár:** a kiválasztott eseményeid átvétele (csak olvasási hozzáférés, csak amikor importálsz; a cím, a nap
+    és az időpont kerül át, a leírás, a helyszín és a résztvevők nem). Ehhez egyszer be kell állítani egy Google-azonosítót,
+    lásd lent. Amíg nincs beállítva, a gomb ezt kiírja, minden más működik.
+- **A telefon vissza gombja** (Androidon a kis háromszög): már nem lép ki az appból, hanem az előző lapra visz: bezárja a
+  nyitott lapot (egymásra nyílt lapoknál az előzőre lép), kilép a chatből, egy buliból, egy ember vagy barát profiljából,
+  és visszamegy az előző fülre. Csak a legelején (az első képernyőn) lép ki az appból, ahogy az Android-appok szoktak.
+- **Adatkezelési tájékoztató és Felhasználási feltételek:** bővült a naptárral, a bejelentett bulikkal és a Google
+  Naptárral (új „Google Naptár” rész). Ezért mindenki egyszer újra elfogadja a feltételeket.
+
+### Mit és hol cserélj le
+
+1. **Firebase → Firestore → Rules:** másold be az új `firestore.rules` teljes tartalmát (a UID-od már benne van), és
+   **Publish**. Új benne: a naptár (`users/{uid}/events`), a kocsmák bejelentett bulijai (`kocsmak/{kid}/plans`) és a buli
+   időpontja (`parties/{kód}.plan`). Ez kell előbb; enélkül a Naptár fül a „frissíteni kell a szabályokat” üzenetet mutatja.
+2. **GitHub → Add file → Upload files:** `index.html`, `app.js`, `backend.js`, `config.js`, `sw.js`, `README.md`,
+   `FEJLESZTES.md`, majd **Commit changes**. (A `config.js`-ben a te adataid vannak, és egy új, egyelőre üres sor:
+   `MASNAPLO_GOOGLE_CLIENT_ID`.) Az ikonokhoz nem kell nyúlni. Az app a következő megnyitáskor frissül (v14); ha a
+   telefonon még a régi látszik, zárd be teljesen, és nyisd meg újra.
+
+### Google Naptár-import beállítása (nem kötelező, egyszer kell)
+
+A Google a naptár olvasásához egy saját „OAuth-klienst” kér az apptól. Ingyenes, kb. 10 perc:
+
+1. **console.cloud.google.com**, fent a projektválasztóban válaszd az **ivas-tracker** projektet (a Firebase-projekted
+   egyben Google Cloud-projekt is).
+2. **APIs & Services → Library:** keresd meg a **Google Calendar API**-t, és **Enable**.
+3. **APIs & Services → OAuth consent screen** (újabban: **Google Auth Platform**): ha még nincs, **Get started** /
+   **Configure**: App name: `Másnapló`, User support email: a te címed, Audience: **External**, Contact: a te címed.
+   - **Data access → Add or remove scopes:** add hozzá a `.../auth/calendar.readonly` jogot (Google Calendar API,
+     „See and download any calendar you can access…”), **Save**.
+   - **Audience → Test users → Add users:** írd be azoknak a Google-címét, akik importálni fognak (a barátaidét is,
+     legfeljebb 100). Amíg az app „Testing” állapotban van, csak ők tudnak belépni; a Google egy „nem ellenőrzött app”
+     figyelmeztetést mutat, ott **Folytatás**. (Nyilvános, ellenőrzött apphoz a Google-nek ellenőriznie kellene; egy baráti
+     társaságnak a Testing mód elég.)
+4. **APIs & Services → Credentials → Create credentials → OAuth client ID:** Application type: **Web application**,
+   Name: `Másnapló`. **Authorized JavaScript origins → Add URI:** a GitHub Pages címed eleje, pl.
+   `https://felhasznalonev.github.io` (csak a protokoll és a domain, perjel és útvonal nélkül). Redirect URI nem kell.
+   **Create.**
+5. A kapott **Client ID**-t (`…apps.googleusercontent.com`) másold be a `config.js` végén:
+   `window.MASNAPLO_GOOGLE_CLIENT_ID = "123…apps.googleusercontent.com";`, és töltsd fel a `config.js`-t.
+   (Ez az azonosító sem titkos, mint a Firebase adatai.)
+6. Próba: Naptár → **Google Naptár** → **Csatlakozás a Google Naptárhoz** → a Google ablakában válaszd a fiókodat, és
+   engedélyezd a naptár olvasását → jelöld ki az eseményeket → **Importálás**. Ha a böngésző letiltja a felugró ablakot,
+   engedélyezd.
+
+A hozzáférést bárki visszavonhatja az import lapján, vagy a Google-fiókjában (myaccount.google.com → Biztonság →
+Harmadik féltől származó alkalmazások).
 
 ## Frissítés: megosztott ivós játékok, világos/sötét mód, Páros-páratlan (v13)
 
@@ -241,12 +441,25 @@ A letiltás és az adatok törlése után ez a rekord már semmire nem használh
   napi bontásban is) és a bulikon felírt italokat a többiek is látják.
 - A saját ivós játékokat csak a készítőjük látja, kivéve a megosztottakat: azokat minden felhasználó látja a készítő
   felhasználónevével.
+- Egy bulimeghívót a címzettje és a küldője lát; elfogadáskor vagy elutasításkor törlődik. Fióktörléskor a neki küldött
+  és az általa küldött, még meg nem válaszolt meghívók is törlődnek.
+- A naptárat (saját események, a Google Naptárból importált események, a bulik, amelyekre jön) csak a felhasználó látja
+  (és a tulajdonos, friss jelszóval). Egy kocsmában bejelentett bulit és azt, hogy ki jön, a kocsma tagjai látják; egy
+  linkkel bejelentett buli nevét, napjait, kezdését és helyszínét az, aki ismeri a buli kódját. A Google-hozzáférést
+  (legfeljebb egy óráig érvényes kulcs) az app nem menti el, csak a telefon memóriájában van, amíg importálsz.
+- A **Google Naptárba** gomb és a **Megnyitás a térképen** link a Google oldalát nyitja meg a buli adataival, illetve
+  a helyszín szövegével (ezeket így a Google megkapja); az **Apple Naptárba (.ics)** gomb a telefonon készít fájlt,
+  semmi nem megy át szerveren. A tartózkodási helyet az app nem kéri.
+- **Emlékeztetők:** a telefon értesítési azonosítóját (`pushTokens`) és az emlékeztetőket (`reminders`: a buli neve,
+  helyszíne, kezdése) csak a felhasználó látja (és a tulajdonos, friss jelszóval); a kiküldő program szerveroldali
+  kulccsal olvassa őket a GitHubon, és a Google Firebase Cloud Messagingnek adja át az értesítést.
 - Egy barátkérést a küldője és a címzettje lát. Egy kocsma nevét, profilképét és tagjait az látja, akinek megvan a
   meghívókódja; a chatet, a kocsmás bulit és a meghívókódot csak a kocsma tagjai. A havi ranglista a tagok nyilvános
   statisztikájából számol; a megszavazott hányások havi számát mindenki telefonja a saját bulijai szavazataiból számolja ki,
   és beírja a kocsmái tagsági adatába (ezt csak a kocsma tagjai látják).
 - **Fiókom törlése** (Profil): a jelszó megadása után törli a fiókot, a felhasználónevet, a statisztikát, a napi naplót,
-  a saját ivós játékokat, a barátságokat és barátkéréseket, minden chat-üzenetet (azokban a kocsmákban is, amelyekből
+  a saját ivós játékokat, a naptárat, az általa bejelentett bulik bejelentését (ezek elmaradnak), a „jövök” jelzéseit,
+  a barátságokat és barátkéréseket, minden chat-üzenetet (azokban a kocsmákban is, amelyekből
   korábban kilépett), valamint a buli-összesítéseket és a szavazatokat minden olyan buliból, amelyet a felhasználó
   ezzel a fiókkal bármelyik eszközén megnyitott, vagy amelyhez napot rendelt. A kocsmáiból kilép: ahol alapító, ott a
   legrégebbi tag kapja meg a kocsmát; ahol ő az utolsó tag, a kocsma minden adatával törlődik. Ha valakinek egy régebbi buliban mégis
@@ -256,7 +469,8 @@ A letiltás és az adatok törlése után ez a rekord már semmire nem használh
 ## Használat
 
 - **Alsó sáv:** Ivós játékok · Naptár · **Kocsma** (középen) · Térkép · Profil (a saját monogramod). Egy kis narancs
-  pötty jelzi az új barátkérést (Profil), illetve a kocsma-meghívót vagy az olvasatlan chat-üzenetet (Kocsma).
+  pötty jelzi az új barátkérést (Profil), a kocsma-meghívót vagy az olvasatlan chat-üzenetet (Kocsma), illetve a
+  kocsmádban új bejelentett bulit (Naptár).
 - **Kocsma:** állandó baráti társaság. A Kocsma fülön **Kocsma alapítása** (név és a 10 profilkép egyike) vagy
   **Belépés kocsmába** (meghívókóddal vagy a meghívó linkkel; belépés előtt látod a nevét, a képét és a tagjait).
   Egyszerre több kocsmának is tagja lehetsz: a fejlécre koppintva válthatsz közöttük, vagy alapíthatsz újat.
@@ -296,7 +510,12 @@ A letiltás és az adatok törlése után ez a rekord már semmire nem használh
   te), és mások megosztott játékai a készítő nevével. Keresés név alapján a megnyitott fülön (az app játékainál az
   eredeti névre is).
 - **Profil → Jelvényeim:** a jelvények helye (fejlesztés alatt); megnyitáskor a háttér elhomályosodik.
-- **Naptár és Térkép:** hamarosan.
+- **Naptár:** havi és heti nézet, saját események, bármennyire előre bejelentett bulik kezdési időponttal (alapból
+  06:00) és helyszínnel (kocsmában, linkkel vagy barátnak küldött meghívóval, „Jövök”, a kezdéskor magától indul
+  annak, aki jön), „Holnap” kártya, térkép link, Google és Apple Naptár gomb, Google Naptár-import, emlékeztető a
+  kezdés előtt (telefononként: 30 perc, 1 vagy 2 óra). Részletek fent, a v14–v17-es frissítéseknél.
+- **Térkép:** hamarosan.
+- **Vissza gomb (Android):** az app előző lapjára visz (lap, alképernyő, előző fül); csak a legelején lép ki az appból.
 - **Mennyiségek:** rövid 4 cl, bor 1 dl, sör 5 dl, víz vagy üdítő 3 dl darabonként. Imperialban brit fl oz és pint.
 - **Verseny:** pontok: rövid +5, bor +3, sör +2, víz vagy üdítő +0,25.
 - **Hányás-szavazás:** egy emberre koppintva a buli többi résztvevője szavazhat (az illető saját magára nem).
@@ -309,9 +528,10 @@ A letiltás és az adatok törlése után ez a rekord már semmire nem használh
 2. Authentication: az **Anonymous** és az **Email/Password** bejelentkezés bekapcsolása.
 3. Firestore Rules: a `firestore.rules` tartalma, Publish.
 4. Project settings → Your apps → Web app: a kapott adatokat írd be a `config.js` fájlba
-   (a `MASNAPLO_PRIVACY` részt és a tulajdonos UID-ját is).
+   (a `MASNAPLO_PRIVACY` részt és a tulajdonos UID-ját is; a Google Naptár-importhoz a `MASNAPLO_GOOGLE_CLIENT_ID`-t, lásd fent).
 5. Feltöltés GitHub Pagesre, majd Authentication → Settings → Authorized domains: `FELHASZNALONEV.github.io`.
 
 ## Költség
 
 A Firebase ingyenes (Spark) csomagja napi 50 000 olvasást és 20 000 írást ad, ez egy baráti társaságnak bőven elég.
+Az emlékeztetők kiküldése (GitHub Actions, Firebase Cloud Messaging) nyilvános repóval szintén ingyenes.

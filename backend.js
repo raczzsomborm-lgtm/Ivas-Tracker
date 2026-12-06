@@ -4,6 +4,9 @@
 const FIREBASE_VERSION = "10.12.2";
 const BASE = "https://www.gstatic.com/firebasejs/" + FIREBASE_VERSION + "/";
 
+// Egy bejelentett buli kezdése: „óó:pp”, ha hiányzik vagy hibás, reggel 6 (a bulinap kezdete).
+function planTimeOf(v) { return typeof v === "string" && /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(v) ? v : "06:00"; }
+
 function hand(backend, problem) {
   if (typeof window.strigulaStart === "function") window.strigulaStart(backend, problem);
   else window.strigulaPending = [backend, problem];
@@ -29,9 +32,10 @@ function hand(backend, problem) {
     return;
   }
 
-  let db, auth;
+  let db, auth, fbApp;
   try {
     const app = appMod.initializeApp(cfg);
+    fbApp = app;
     try {
       db = fs.initializeFirestore(app, {
         localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }),
@@ -137,6 +141,39 @@ function hand(backend, problem) {
   const friendsColl = (uid) => fs.collection(db, "users", uid, "friends");
   const reqRef = (from, to) => fs.doc(db, "friendReqs", from + "_" + to);
   const reqColl = () => fs.collection(db, "friendReqs");
+  // Naptár (2. ütem): saját események, és a kocsmákban bejelentett bulik.
+  const eventRef = (uid, id) => fs.doc(db, "users", uid, "events", id);
+  const eventsColl = (uid) => fs.collection(db, "users", uid, "events");
+  const kPlanRef = (kid, code) => fs.doc(db, "kocsmak", kid, "plans", code);
+  const kPlansColl = (kid) => fs.collection(db, "kocsmak", kid, "plans");
+  const partyRef = (code) => fs.doc(db, "parties", code);
+  // Bulimeghívó egy barátomtól (bulinként egy dokumentum, azonosítója a buli kódja).
+  const pinvRef = (uid, code) => fs.doc(db, "users", uid, "pinvites", code);
+  const pinvColl = (uid) => fs.collection(db, "users", uid, "pinvites");
+  // Emlékeztetők (v17): a telefonok értesítési azonosítói és a bulik, amelyekről emlékeztetőt kérnek. Felső szintű
+  // gyűjtemények (a küldő program így index-beállítás nélkül lekérdezheti őket); csak a gazdájuk látja.
+  const pushRef = (tid) => fs.doc(db, "pushTokens", tid);
+  const pushColl = () => fs.collection(db, "pushTokens");
+  const remRef = (uid, code) => fs.doc(db, "reminders", uid + "_" + code);
+  const remColl = () => fs.collection(db, "reminders");
+  // A Firebase Messaging csak akkor töltődik be, amikor valaki az emlékeztetőt bekapcsolja (vagy már be van kapcsolva).
+  let msgMod = null, messaging = null;
+  async function fcm() {
+    if (!msgMod) msgMod = await import(BASE + "firebase-messaging.js");
+    if (!messaging) messaging = msgMod.getMessaging(fbApp);
+    return messaging;
+  }
+  // Egy felhasználó emlékeztetős adatai (fióktörléshez).
+  async function pushRefsOf(uid) {
+    const refs = [];
+    for (const coll of [pushColl(), remColl()]) {
+      try {
+        const s = await fs.getDocs(fs.query(coll, fs.where("uid", "==", uid)));
+        s.docs.forEach((d) => refs.push(d.ref));
+      } catch (e) { console.error(e); }
+    }
+    return refs;
+  }
   const KCODE_RE = /^[a-z0-9]{8}$/;
   const objOf = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
   function newKCode() {
@@ -174,6 +211,26 @@ function hand(backend, problem) {
   }
   // Egy kocsma teljes törlése: tagok, üzenetek, meghívókód, maga a kocsma. admin: a tulajdonos végzi (naplózva).
   async function wipeKocsma(kid, k, admin, label) {
+    if (admin) {
+      // A tulajdonos előbb magát a kocsmát (és a kódját) törli, utána a tagokat, üzeneteket, bejelentéseket. Fordított
+      // sorrendben a tagság nélkül maradt, de még létező kocsmát az alapító appja hibának látná, és visszaírná a tagságát.
+      let codeOk = false;
+      if (k && KCODE_RE.test(k.code)) { try { codeOk = (await fs.getDoc(kCodeRef(k.code))).exists(); } catch (e) {} }
+      const b0 = fs.writeBatch(db);
+      if (codeOk) b0.delete(kCodeRef(k.code));
+      b0.delete(kocsmaRef(kid));
+      b0.set(logRef(), kLog("kdelete", null, kid, label));
+      await b0.commit();
+      for (const coll of [kPlansColl(kid), kMembersColl(kid), kMsgColl(kid)]) {
+        const ds = await fs.getDocs(coll);
+        await deleteRefs(ds.docs.map((d) => d.ref), 400);
+      }
+      return;
+    }
+    // A bejelentett bulik a tagok előtt törlődnek, hogy a tagok törlése és a kocsma törlése között ne legyen hosszabb
+    // szünet.
+    const plans = await fs.getDocs(kPlansColl(kid));
+    await deleteRefs(plans.docs.map((d) => d.ref), admin ? 400 : 8);
     const ms = await fs.getDocs(kMembersColl(kid));
     const others = ms.docs.filter((d) => admin || d.id !== user.uid).map((d) => d.ref);
     await deleteRefs(others, admin ? 400 : 8);
@@ -200,6 +257,11 @@ function hand(backend, problem) {
     const others = ms.docs.filter((d) => d.id !== uid)
       .map((d) => ({ uid: d.id, at: Number(d.data().at) || 0 }))
       .sort((a, b) => a.at - b.at || (a.uid < b.uid ? -1 : 1));
+    // A kilépő „jövök” jelzései a kocsma bejelentett bulijain (a kilépés előtt, amíg még tag).
+    try {
+      const gs = await fs.getDocs(fs.query(kPlansColl(kid), fs.where("going." + uid, "==", true)));
+      for (const d of gs.docs) await fs.setDoc(d.ref, { going: { [uid]: fs.deleteField() } }, { merge: true });
+    } catch (e) { console.error(e); }
     if (k.owner === uid && !others.length) {
       if (o.admin) await wipeKocsma(kid, k, true, o.label);
       else await wipeKocsma(kid, k, false);
@@ -233,7 +295,19 @@ function hand(backend, problem) {
     }
     try {
       const fr = await fs.getDocs(friendsColl(uid));
-      for (const d of fr.docs) refs.push(friendRef(d.id, uid), d.ref);
+      for (const d of fr.docs) {
+        refs.push(friendRef(d.id, uid), d.ref);
+        // az általa küldött, még meg nem válaszolt bulimeghívók a barátainál
+        try {
+          const ps = await fs.getDocs(fs.query(pinvColl(d.id), fs.where("by", "==", uid)));
+          ps.docs.forEach((x) => refs.push(x.ref));
+        } catch (e) { console.error(e); }
+      }
+    } catch (e) { console.error(e); }
+    // a neki küldött bulimeghívók
+    try {
+      const ps = await fs.getDocs(pinvColl(uid));
+      ps.docs.forEach((x) => refs.push(x.ref));
     } catch (e) { console.error(e); }
     for (const dir of ["from", "to"]) {
       try {
@@ -242,6 +316,40 @@ function hand(backend, problem) {
       } catch (e) { console.error(e); }
     }
     return refs;
+  }
+
+  // Naptár-nyomok (fióktörléshez, tulajdonosi törléshez): a saját eseményei, a kocsmákban általa bejelentett bulik
+  // (ezek elmaradnak), a „jövök” jelzései a mostani kocsmáiban, és az általa bejelentett bulik időpontja (a buli neve marad).
+  // A kocsmák a kilépés előtt kerülnek sorra, mert a „jövök” jelzés törléséhez még tagnak kell lennie.
+  async function planTraces(uid, kids, formerKids) {
+    // Letiltott felhasználó a kocsmákat és a bulikat nem olvashatja: ő csak a saját bejelentéseit törli
+    // (a „jövök” jelzése egy azonosítóként marad; a tagok listájában már nem szerepel, ezért sehol nem látszik).
+    let banned = false;
+    if (uid === user.uid) { try { banned = (await fs.getDoc(bannedRef(uid))).exists(); } catch (e) {} }
+    for (const kid of banned ? [] : kids) {
+      try {
+        const s = await fs.getDocs(fs.query(kPlansColl(kid), fs.where("going." + uid, "==", true)));
+        for (const d of s.docs) {
+          if (d.data().by === uid) continue;
+          try { await fs.setDoc(d.ref, { going: { [uid]: fs.deleteField() } }, { merge: true }); } catch (e) { console.error(e); }
+        }
+      } catch (e) { console.error(e); }
+    }
+    const refs = [];
+    for (const kid of new Set([...kids, ...formerKids])) {
+      try {
+        const s = await fs.getDocs(fs.query(kPlansColl(kid), fs.where("by", "==", uid)));
+        s.docs.forEach((d) => refs.push(d.ref));
+      } catch (e) { console.error(e); }
+    }
+    try { await deleteRefs(refs, 8); } catch (e) { console.error(e); }
+    if (banned) return;
+    try {
+      const s = await fs.getDocs(fs.query(fs.collection(db, "parties"), fs.where("plan.by", "==", uid)));
+      for (const d of s.docs) {
+        try { await fs.setDoc(d.ref, { plan: fs.deleteField(), updatedAt: Date.now() }, { merge: true }); } catch (e) { console.error(e); }
+      }
+    } catch (e) { console.error(e); }
   }
 
   /* ----- napi napló: egy nap dokumentuma -----
@@ -495,6 +603,7 @@ function hand(backend, problem) {
       } catch (e) { console.error(e); }
       // Kocsmák: kilépés mindegyikből (alapítóként a legrégebbi tag kapja meg, utolsó tagként a kocsma törlődik).
       const kids = new Set([...Object.keys(objOf(priv.kocsmak)), ...(extraKocsmak || [])]);
+      await planTraces(u.uid, kids, Object.keys(objOf(priv.kmsg)));
       for (const kid of kids) {
         try { await removeFromKocsma(kid, u.uid, {}); }
         catch (e) {
@@ -518,6 +627,9 @@ function hand(backend, problem) {
       for (const g of games.docs) refs.push(g.ref);
       const ug = await fs.getDocs(fs.query(ugColl(), fs.where("uid", "==", u.uid)));
       for (const g of ug.docs) refs.push(g.ref);
+      const evs = await fs.getDocs(eventsColl(u.uid));
+      for (const e of evs.docs) refs.push(e.ref);
+      refs.push(...(await pushRefsOf(u.uid)));
       for (const c of [...codes]) {
         if (typeof c === "string" && /^[a-z0-9-]{3,40}$/.test(c)) refs.push(playerRef(c, u.uid), voteRef(c, u.uid));
       }
@@ -713,6 +825,7 @@ function hand(backend, problem) {
       if (priv.parties && typeof priv.parties === "object") Object.keys(priv.parties).forEach((c) => codes.add(c));
       // Kocsmák: eltávolítás (alapítóként a legrégebbi tag kapja meg, utolsó tagként a kocsma törlődik).
       const kids = new Set(Object.keys(objOf(priv.kocsmak)));
+      await planTraces(uid, kids, Object.keys(objOf(priv.kmsg)));
       for (const kid of kids) {
         try { await removeFromKocsma(kid, uid, { admin: true, label }); } catch (e) { console.error(e); }
       }
@@ -731,6 +844,9 @@ function hand(backend, problem) {
       for (const g of games.docs) refs.push(g.ref);
       const ug = await fs.getDocs(fs.query(ugColl(), fs.where("uid", "==", uid)));
       for (const g of ug.docs) refs.push(g.ref);
+      const evs = await fs.getDocs(eventsColl(uid));
+      for (const e of evs.docs) refs.push(e.ref);
+      refs.push(...(await pushRefsOf(uid)));
       for (const c of codes) if (typeof c === "string" && /^[a-z0-9-]{3,40}$/.test(c)) refs.push(playerRef(c, uid), voteRef(c, uid));
       if (key) { const m = await fs.getDoc(nameRef(key)); if (m.exists() && m.data().uid === uid) refs.push(nameRef(key)); }
       refs.push(userRef(uid), privRef(uid));
@@ -850,6 +966,10 @@ function hand(backend, problem) {
       await batch.commit();
     },
     async adminDeleteParty(party, label) {
+      // Ha előre bejelentett kocsmás buli volt, a kocsmában lévő bejelentése is törlődik.
+      let planKid = null;
+      try { const ps = await fs.getDoc(partyRef(party)); const pl = ps.exists() ? ps.data().plan : null; if (pl && typeof pl.kid === "string" && pl.kid) planKid = pl.kid; } catch (e) {}
+      if (planKid) { try { await fs.deleteDoc(kPlanRef(planKid, party)); } catch (e) { console.error(e); } }
       const [players, votes] = await Promise.all([
         fs.getDocs(fs.collection(db, "parties", party, "players")),
         fs.getDocs(fs.collection(db, "parties", party, "votes")),
@@ -1264,6 +1384,120 @@ function hand(backend, problem) {
       await b.commit();
     },
 
+    /* ----- naptár: saját események (csak a felhasználó látja) ----- */
+    watchEvents(next, onError) {
+      return watchColl(fs.query(eventsColl(user.uid), fs.limit(1500)), next, onError);
+    },
+    saveEvent(id, data) {
+      const ref = id ? eventRef(user.uid, id) : fs.doc(eventsColl(user.uid));
+      return { id: ref.id, done: fs.setDoc(ref, data) };
+    },
+    deleteEvent(id) { return fs.deleteDoc(eventRef(user.uid, id)); },
+    // Google Naptárból kiválasztott események (állandó azonosítóval, így az újraimportálás frissít, nem duplikál).
+    async importEvents(list) {
+      for (let i = 0; i < list.length; i += 400) {
+        const b = fs.writeBatch(db);
+        list.slice(i, i + 400).forEach((x) => b.set(eventRef(user.uid, x.id), x.data));
+        await b.commit();
+      }
+    },
+
+    /* ----- előre bejelentett bulik ----- */
+    watchKPlans(kid, next, onError) {
+      return watchColl(fs.query(kPlansColl(kid), fs.limit(100)), next, onError);
+    },
+    // Bejelentés: a buli (névvel és időponttal), kocsmás bejelentésnél a kocsmában is, és a bejelentő naptárába
+    // (ő is jön). p = { code, name, from, to, time, kid?, place? }
+    async announceParty(p) {
+      const now = Date.now();
+      p = Object.assign({}, p, { time: planTimeOf(p.time) });
+      const plan = { from: p.from, to: p.to, by: user.uid, time: p.time };
+      if (p.kid) plan.kid = p.kid;
+      if (p.place) plan.place = p.place;
+      const kp = { name: p.name, from: p.from, to: p.to, time: p.time, by: user.uid, at: now, going: { [user.uid]: true } };
+      if (p.place) kp.place = p.place;
+      const b = fs.writeBatch(db);
+      b.set(partyRef(p.code), { name: p.name, createdAt: p.createdAt || now, updatedAt: now, plan });
+      if (p.kid) b.set(kPlanRef(p.kid, p.code), kp);
+      b.set(eventRef(user.uid, "p_" + p.code), { title: p.name, from: p.from, to: p.to, time: p.time, note: "", place: p.place || "", src: "plan", party: p.code, kid: p.kid || null, createdAt: now, updatedAt: now });
+      await b.commit();
+    },
+    // A bejelentő módosítja a nevet vagy az időpontot (a kocsmában és a saját naptárában is).
+    async updatePlan(p) {
+      p = Object.assign({}, p, { time: planTimeOf(p.time) });
+      const now = Date.now();
+      const plan = { from: p.from, to: p.to, by: user.uid, time: p.time, place: p.place || fs.deleteField() };
+      if (p.kid) plan.kid = p.kid;
+      const b = fs.writeBatch(db);
+      b.set(partyRef(p.code), { name: p.name, updatedAt: now, plan }, { merge: true });
+      if (p.kid) b.set(kPlanRef(p.kid, p.code), { name: p.name, from: p.from, to: p.to, time: p.time, place: p.place || fs.deleteField() }, { merge: true });
+      b.set(eventRef(user.uid, "p_" + p.code), { title: p.name, from: p.from, to: p.to, time: p.time, place: p.place || "", updatedAt: now }, { merge: true });
+      await b.commit();
+    },
+    // Lemondás: a buli megmarad (a neve és a már hozzá rendelt napok), csak a bejelentés tűnik el.
+    async cancelPlan(code, kid) {
+      const b = fs.writeBatch(db);
+      b.set(partyRef(code), { plan: fs.deleteField(), updatedAt: Date.now() }, { merge: true });
+      if (kid) b.delete(kPlanRef(kid, code));
+      b.delete(eventRef(user.uid, "p_" + code));
+      await b.commit();
+    },
+    // „Jövök” / „Mégsem jövök”: a saját naptáramban (ebből indul a buli reggel 6-kor), és ha kocsmás, a kocsmában is.
+    async rsvp(code, kid, going, ev) {
+      const b = fs.writeBatch(db);
+      if (kid) b.set(kPlanRef(kid, code), { going: { [user.uid]: going ? true : fs.deleteField() } }, { merge: true });
+      if (going) b.set(eventRef(user.uid, "p_" + code), ev);
+      else b.delete(eventRef(user.uid, "p_" + code));
+      // a bulira kapott meghívó (ha volt) ezzel megválaszolva
+      b.delete(pinvRef(user.uid, code));
+      await b.commit();
+    },
+    // Bulimeghívók: a nekem küldöttek; küldés egy barátnak (a barát fiókjánál, a buli kódjával); elutasítás.
+    watchPInvites(next, onError) {
+      return watchColl(fs.query(pinvColl(user.uid), fs.limit(100)), next, onError);
+    },
+    sendPInvite(fid, code, d) {
+      const data = { by: user.uid, name: d.name, from: d.from, to: d.to, time: planTimeOf(d.time), at: Date.now() };
+      if (d.place) data.place = d.place;
+      return fs.setDoc(pinvRef(fid, code), data);
+    },
+    dismissPInvite(code) { return fs.deleteDoc(pinvRef(user.uid, code)); },
+
+    /* ----- emlékeztetők (v17) ----- */
+    // A böngésző tud-e Firebase-értesítést fogadni (a modul betöltésével együtt).
+    async pushSupported() {
+      try { await fcm(); return await msgMod.isSupported(); } catch (e) { console.error(e); return false; }
+    },
+    // Ennek a telefonnak az értesítési azonosítója (a Firebase Cloud Messaging adja; a mi service workerünkkel).
+    async pushToken(vapidKey, reg) {
+      const m = await fcm();
+      return msgMod.getToken(m, { vapidKey, serviceWorkerRegistration: reg || undefined });
+    },
+    async pushDeleteToken() {
+      try { const m = await fcm(); await msgMod.deleteToken(m); } catch (e) { console.error(e); }
+    },
+    watchPushTokens(next, onError) {
+      return watchColl(fs.query(pushColl(), fs.where("uid", "==", user.uid), fs.limit(20)), next, onError);
+    },
+    savePushToken(tid, token, lead) {
+      return fs.setDoc(pushRef(tid), { uid: user.uid, token, lead, at: Date.now() });
+    },
+    setPushLead(tid, lead) {
+      return fs.setDoc(pushRef(tid), { lead, at: Date.now() }, { merge: true });
+    },
+    deletePushToken(tid) { return fs.deleteDoc(pushRef(tid)); },
+    async myReminders() {
+      const s = await fs.getDocs(fs.query(remColl(), fs.where("uid", "==", user.uid), fs.limit(500)));
+      return s.docs.map((d) => d.data());
+    },
+    // Összefésüléssel ír: a küldő program „sent” jelzése megmarad.
+    setReminder(code, r) {
+      return fs.setDoc(remRef(user.uid, code), { uid: user.uid, code, name: r.name, place: r.place, start: r.start }, { merge: true });
+    },
+    deleteReminder(code) { return fs.deleteDoc(remRef(user.uid, code)); },
+    // A kocsma alapítója törölhet egy bejelentést (moderálás).
+    deleteKPlan(kid, code) { return fs.deleteDoc(kPlanRef(kid, code)); },
+
     /* ----- a buli neve és kezdete ----- */
     watchParty(party, next, onError) {
       return fs.onSnapshot(fs.doc(db, "parties", party),
@@ -1274,7 +1508,8 @@ function hand(backend, problem) {
       const s = await fs.getDoc(fs.doc(db, "parties", party));
       return s.exists() ? s.data() : null;
     },
-    setPartyMeta(party, data) { return fs.setDoc(fs.doc(db, "parties", party), data); },
+    // Összefésüléssel ír, hogy a bejelentett buli időpontja (plan) megmaradjon.
+    setPartyMeta(party, data) { return fs.setDoc(fs.doc(db, "parties", party), data, { merge: true }); },
 
     /* ----- hányás-szavazás: mindenki a saját szavazatait írja ----- */
     watchVotes(party, next, onError) {

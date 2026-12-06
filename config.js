@@ -25,3 +25,18 @@ window.MASNAPLO_PRIVACY = {
   Ez itt csak a Tulajdonos menüt jeleníti meg; a jogot a szerver adja a szabályok alapján.
 */
 window.MASNAPLO_OWNER_UID = "3hTaBCw1TYdBJt4mfVm3w0mEm7y1";
+
+/*
+  Google Naptár-import (nem kötelező): a Google Cloud Console-ban létrehozott OAuth-kliens azonosítója
+  (Webes alkalmazás, …apps.googleusercontent.com). Amíg üres, a Naptár fülön az import nem érhető el,
+  minden más működik. A beállítás lépései a README „Google Naptár-import beállítása” részében vannak.
+*/
+window.MASNAPLO_GOOGLE_CLIENT_ID = "";
+
+/*
+  Emlékeztetők a bulik előtt (nem kötelező): a Firebase projekt webes értesítési kulcsa (VAPID, nyilvános kulcs).
+  Firebase konzol → Projektbeállítások (fogaskerék) → Cloud Messaging → Webes konfiguráció → Web Push-tanúsítványok →
+  Kulcspár létrehozása, és a „Kulcspár” oszlopban lévő hosszú szöveg jön ide. Amíg üres, az emlékeztető nem látszik
+  az appban, minden más működik. A kiküldéshez a GitHubon is kell egy beállítás: README „Emlékeztetők beállítása”.
+*/
+window.MASNAPLO_VAPID_KEY = "";

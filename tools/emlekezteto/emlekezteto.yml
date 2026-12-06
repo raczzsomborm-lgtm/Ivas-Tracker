@@ -1,0 +1,39 @@
+# MÁSOLAT: ennek a fájlnak a GitHubon a .github/workflows/emlekezteto.yml helyen kell lennie (README: Emlékeztetők
+# beállítása, 4. lépés). A projekt mappájában lévő .github/workflows/emlekezteto.yml ugyanez.
+# Másnapló – emlékeztetők a bulik előtt. 10 percenként lefut, és kiküldi az esedékes értesítéseket.
+# Beállítás: README „Emlékeztetők beállítása” (kell hozzá a FIREBASE_SERVICE_ACCOUNT titok).
+# Kézi futtatás: a repó Actions fülén „Buli-emlékeztetők” → Run workflow.
+name: Buli-emlékeztetők
+
+on:
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: emlekezteto
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  kuldes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TZ: Europe/Budapest
+      FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: tools/emlekezteto
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Telepítés
+        working-directory: tools/emlekezteto
+        run: npm install --no-audit --no-fund --omit=dev
+      - name: Emlékeztetők kiküldése
+        working-directory: tools/emlekezteto
+        run: node send.mjs

@@ -25,10 +25,10 @@
   const PALETTE = ["#E4572E", "#F3A712", "#3BB273", "#2D9CDB", "#9B5DE5", "#F15BB5", "#00B8A9", "#C0A16B"];
   const SVGNS = "http://www.w3.org/2000/svg";
   // A hozzájárulás verziója: ha változik, mindenki újra látja a hozzájárulási képernyőt (a feltételek lényeges módosításakor is emelni kell).
-  const CONSENT_V = "2026-11-27c";
+  const CONSENT_V = "2026-12-05d";
   // A Felhasználási feltételek és az Adatkezelési tájékoztató „Utolsó módosítás” dátuma.
-  const TERMS_DATE = "2026. november 27.";
-  const PRIVACY_DATE = "2026. november 27.";
+  const TERMS_DATE = "2026. december 5.";
+  const PRIVACY_DATE = "2026. december 5.";
   const MIGRATION_V = 1;
   const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
   const RECENT_DAY = 10;
@@ -53,6 +53,21 @@
   const KCODE_RE = /^[a-z0-9]{8}$/;
   const KID_RE = /^[A-Za-z0-9]{10,40}$/;
   const TABS = ["games", "calendar", "kocsma", "map", "profile"];
+  // Naptár (2. ütem): saját események, bejelentett bulik, Google Naptár-import.
+  const EV_TITLE_MAX = 80;
+  const EV_NOTE_MAX = 500;
+  const EV_SPAN_MAX = 60;      // egy esemény legfeljebb ennyi napos
+  const PLAN_SPAN_MAX = 14;    // egy bejelentett buli legfeljebb ennyi napos (előre bármennyire be lehet jelenteni)
+  const PLAN_TIME_DEFAULT = "06:00"; // a bejelentett buli kezdése, ha a bejelentő nem ad meg mást (a bulinap kezdete)
+  const PUSH_LEADS = [30, 60, 120];  // emlékeztető ennyi perccel a kezdés előtt (telefononként választható)
+  const PUSH_LEAD_DEFAULT = 60;
+  const PUSH_DENIED = "Az értesítéseket letiltottad ennek az oldalnak. Engedélyezd a böngészőben (Chrome: a cím melletti ikon → Értesítések) vagy a telefon beállításaiban, aztán válaszd újra.";
+  const PLACE_MAX = 100;       // helyszín (szöveg)
+  const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const GCAL_SCOPE = "https://www.googleapis.com/auth/calendar.readonly";
+  const GIS_SRC = "https://accounts.google.com/gsi/client";
+  const GCAL_API = "https://www.googleapis.com/calendar/v3/";
+  const GCAL_PAST = 30, GCAL_AHEAD = 180;   // az import ennyi napra néz vissza, illetve előre
   const OWNER_UID = (() => {
     const u = window.MASNAPLO_OWNER_UID;
     return typeof u === "string" && /^[A-Za-z0-9]{10,64}$/.test(u.trim()) ? u.trim() : "";
@@ -222,6 +237,13 @@
     // barátok
     friends: new Map(), friendsLoaded: false, reqIn: new Map(), reqOut: new Map(), socialError: false,
     dismissing: new Set(), profUser: null,
+    // naptár
+    events: new Map(), eventsLoaded: false, eventsSynced: false, eventsError: false,
+    kPlans: new Map(), kPlanUnsubs: new Map(), kPlanFail: new Map(), plansError: false,
+    calMonth: null, calSel: null, calView: "month", rsvpChecked: new Set(), autoBusy: false,
+    gcal: null, pinvites: new Map(), pinvLoaded: false, pinvSent: new Set(),
+    // emlékeztetők: a fiókom telefonjainak azonosítói (tid → {lead, at}) és a szerveren lévő emlékeztetőim (kód → …)
+    push: { tokens: new Map(), loaded: false, started: false, busy: false, rem: null, remBusy: false, remAgain: false, clean: false, unsub: null },
   };
 
   /* ---------- buli kódok és a Bulijaim lista (ezen a telefonon) ---------- */
@@ -1008,7 +1030,7 @@
     } finally {
       S.migrating = false;
     }
-    if (S.migrationDone) { flushDerive(); checkMyParty(); if (S.phase === "ready") scheduleVomits(); }
+    if (S.migrationDone) { flushDerive(); checkMyParty(); if (S.phase === "ready") { scheduleVomits(); scheduleAutoStart(); } }
     if (S.phase === "ready") renderAll();
   }
   window.addEventListener("online", () => {
@@ -1196,6 +1218,7 @@
     try {
       const kids = new Set([...Object.keys(S.privK || {}), ...S.kocsmak.keys()]);
       await S.backend.deleteAccount(pw, [...codes], [...kids]);
+      try { await Promise.race([S.backend.pushDeleteToken(), pause(3000)]); } catch (e) {}
     } catch (e) {
       console.error(e);
       S.deleting = false;
@@ -1206,7 +1229,7 @@
       else say(authErrorText(e), true);
       return;
     }
-    for (const k of ["strigula-party", "strigula-parties", "strigula-hidden-parties", "strigula-units", "strigula-install-hidden", "strigula-pending-email", "strigula-id", "strigula-name", "masnaplo-kocsma", "masnaplo-chat-read", "masnaplo-vomits", "masnaplo-vsent", "masnaplo-kchecked", "masnaplo-theme"]) lsSet(k, null);
+    for (const k of ["strigula-party", "strigula-parties", "strigula-hidden-parties", "strigula-units", "strigula-install-hidden", "strigula-pending-email", "strigula-id", "strigula-name", "masnaplo-kocsma", "masnaplo-chat-read", "masnaplo-vomits", "masnaplo-vsent", "masnaplo-kchecked", "masnaplo-theme", "masnaplo-autostart", "masnaplo-plans-seen", "masnaplo-push"]) lsSet(k, null);
     S.phase = "boot";
     say("A fiókodat és az adataidat töröltük. Viszlát!");
     restart(1800);
@@ -1240,6 +1263,10 @@
     lsSet("masnaplo-vomits", null);
     lsSet("masnaplo-vsent", null);
     lsSet("masnaplo-kchecked", null);
+    lsSet("masnaplo-autostart", null);
+    lsSet("masnaplo-plans-seen", null);
+    S.gcal = null;
+    await pushForget();
     try { await S.backend.signOut(); } catch (e) {}
     restart();
   }
@@ -1307,7 +1334,7 @@
         const was = S.daysSynced;
         if (!snap.fromCache) S.daysSynced = true;
         learnParties();
-        if (S.daysSynced) { if (!was) flushDerive(); checkMyParty(); scheduleVomits(); }
+        if (S.daysSynced) { if (!was) flushDerive(); checkMyParty(); scheduleVomits(); if (S.phase === "ready") scheduleAutoStart(); }
         if (S.phase === "ready") { renderAll(); maybeInvite(); }
       }, (e) => {
         S.daysLoaded = true;
@@ -1368,6 +1395,271 @@
     if (S.gamesMigrated || !canEdit() || typeof S.backend.migrateGames !== "function") return;
     S.gamesMigrated = true;
     Promise.resolve().then(() => S.backend.migrateGames()).catch((e) => { console.error(e); });
+  }
+  /* ---------- naptár: adatok ---------- */
+  function sanitizeEvent(d) {
+    const src = d && typeof d === "object" ? d : {};
+    const from = typeof src.from === "string" && DAY_RE.test(src.from) ? src.from : null;
+    if (!from) return null;
+    let to = typeof src.to === "string" && DAY_RE.test(src.to) ? src.to : from;
+    if (to < from) to = from;
+    return {
+      title: cleanLine(typeof src.title === "string" ? src.title : "", EV_TITLE_MAX) || "Esemény",
+      from, to,
+      time: typeof src.time === "string" && TIME_RE.test(src.time) ? src.time : null,
+      note: cleanText(typeof src.note === "string" ? src.note : "", EV_NOTE_MAX),
+      place: cleanLine(typeof src.place === "string" ? src.place : "", PLACE_MAX),
+      src: ["app", "google", "plan"].includes(src.src) ? src.src : "app",
+      party: typeof src.party === "string" && cleanParty(src.party) === src.party ? src.party : null,
+      kid: typeof src.kid === "string" && KID_RE.test(src.kid) ? src.kid : null,
+      createdAt: num(src.createdAt), updatedAt: num(src.updatedAt),
+    };
+  }
+  function subscribeEvents() {
+    if (typeof S.backend.watchEvents !== "function") { S.eventsLoaded = true; return; }
+    try {
+      S.backend.watchEvents((snap) => {
+        const m = new Map();
+        for (const d of snap.docs) {
+          const e = sanitizeEvent(d.data);
+          if (!e) continue;
+          m.set(d.id, e);
+          if (e.party && !partyNames.has(e.party)) partyNames.set(e.party, cleanPartyName(e.title));
+        }
+        S.events = m;
+        S.eventsLoaded = true;
+        S.eventsError = false;
+        if (!snap.fromCache) S.eventsSynced = true;
+        if (S.phase === "ready") { renderAll(); scheduleAutoStart(); scheduleRsvpSync(); scheduleReminderSync(); }
+      }, (e) => {
+        S.eventsLoaded = true;
+        if (errCode(e) === "permission-denied") { S.eventsError = true; checkBanned(); }
+        if (S.phase === "ready") renderAll();
+      });
+    } catch (e) {}
+  }
+  // Egy kocsma bejelentett bulija: { code, name, from, to, by, at, going: Set(uid) }
+  function sanitizePlan(code, d) {
+    const src = d && typeof d === "object" ? d : {};
+    if (cleanParty(code) !== code || typeof src.from !== "string" || !DAY_RE.test(src.from)) return null;
+    let to = typeof src.to === "string" && DAY_RE.test(src.to) ? src.to : src.from;
+    if (to < src.from) to = src.from;
+    const going = new Set();
+    if (src.going && typeof src.going === "object") for (const [u, v] of Object.entries(src.going)) if (v === true) going.add(u);
+    return { code, name: cleanPartyName(src.name) || "Buli", from: src.from, to, time: planTime(src.time), by: typeof src.by === "string" ? src.by : "", at: num(src.at), going,
+      place: cleanLine(typeof src.place === "string" ? src.place : "", PLACE_MAX) };
+  }
+  // Bulimeghívó egy barátomtól: { by, name, from, to, time, place, at }
+  function sanitizePInvite(d) {
+    const src = d && typeof d === "object" ? d : {};
+    if (typeof src.from !== "string" || !DAY_RE.test(src.from) || typeof src.by !== "string") return null;
+    let to = typeof src.to === "string" && DAY_RE.test(src.to) ? src.to : src.from;
+    if (to < src.from) to = src.from;
+    return { by: src.by, name: cleanPartyName(src.name) || "Buli", from: src.from, to, time: planTime(src.time), place: cleanLine(typeof src.place === "string" ? src.place : "", PLACE_MAX), at: num(src.at) };
+  }
+  function subscribePInvites() {
+    if (typeof S.backend.watchPInvites !== "function") { S.pinvLoaded = true; return; }
+    try {
+      S.backend.watchPInvites((snap) => {
+        const m = new Map();
+        for (const d of snap.docs) {
+          if (cleanParty(d.id) !== d.id) continue;
+          const v = sanitizePInvite(d.data);
+          if (!v) continue;
+          m.set(d.id, v);
+          if (!partyNames.has(d.id)) partyNames.set(d.id, v.name);
+        }
+        // a memóriában igazított (módosult bulis) meghívók maradnak, amíg a dokumentum nem változik
+        for (const [code, v] of m) { const old = S.pinvites.get(code); if (old && old.at === v.at && S.rsvpChecked.has("inv|" + code)) m.set(code, old); }
+        S.pinvites = m;
+        S.pinvLoaded = true;
+        if (S.phase === "ready") { renderAll(); tidyPInvites(); scheduleRsvpSync(); }
+      }, (e) => { S.pinvLoaded = true; if (errCode(e) === "permission-denied") S.plansError = true; if (S.phase === "ready") renderAll(); });
+    } catch (e) {}
+  }
+  // A már megválaszolt (jövök rá) vagy lejárt meghívók csendben törlődnek.
+  let tidyBusy = false;
+  function tidyPInvites() {
+    if (tidyBusy || !canEdit() || !S.eventsLoaded) return;
+    const t = todayKey();
+    const drop = [...S.pinvites.entries()].filter(([code, v]) => v.to < t || S.events.has("p_" + code)).map(([code]) => code);
+    if (!drop.length) return;
+    tidyBusy = true;
+    Promise.all(drop.map(c => Promise.resolve().then(() => S.backend.dismissPInvite(c)).catch(() => {}))).finally(() => { tidyBusy = false; });
+  }
+  // A nekem küldött, még meg nem válaszolt meghívók (a jövőbeliek).
+  function openPInvites() {
+    const t = todayKey();
+    return [...S.pinvites.entries()].filter(([code, v]) => v.to >= t && !S.events.has("p_" + code))
+      .sort((a, b) => (a[1].from < b[1].from ? -1 : a[1].from > b[1].from ? 1 : 0));
+  }
+  // A kocsma bejelentett buliit a kocsma első sikeres pillanatképe után kezdjük figyelni (a tagság ekkor már a szerveren van).
+  // Ha a szerver leállítja (pl. a belépésünk még úton volt), a kocsma következő frissítésekor újraindul (legfeljebb 4×).
+  function watchKPlans(kid) {
+    if (!S.backend || typeof S.backend.watchKPlans !== "function" || S.kPlanUnsubs.has(kid)) return;
+    if ((S.kPlanFail.get(kid) || 0) >= 4) return;
+    let unsub = null;
+    try {
+      unsub = S.backend.watchKPlans(kid, (snap) => {
+        if (!S.kPlanUnsubs.has(kid)) return;
+        const m = new Map();
+        for (const d of snap.docs) {
+          const p = sanitizePlan(d.id, d.data);
+          if (!p) continue;
+          m.set(d.id, p);
+          if (!partyNames.has(p.code)) partyNames.set(p.code, p.name);
+        }
+        S.kPlans.set(kid, { map: m, server: !snap.fromCache });
+        S.kPlanFail.delete(kid);
+        S.plansError = false;
+        if (S.phase === "ready") { renderAll(); scheduleRsvpSync(); }
+      }, (e) => {
+        const u = S.kPlanUnsubs.get(kid);
+        S.kPlanUnsubs.delete(kid);
+        if (u) { try { u(); } catch (e2) {} }
+        S.kPlanFail.set(kid, (S.kPlanFail.get(kid) || 0) + 1);
+        if (errCode(e) === "permission-denied" && (S.kPlanFail.get(kid) || 0) >= 4) { S.plansError = true; if (S.phase === "ready") renderAll(); }
+      });
+    } catch (e) {}
+    S.kPlanUnsubs.set(kid, unsub || (() => {}));
+  }
+  function stopKPlans(kid) {
+    const u = S.kPlanUnsubs.get(kid);
+    S.kPlanUnsubs.delete(kid);
+    if (u) { try { u(); } catch (e) {} }
+    S.kPlans.delete(kid);
+  }
+  // A kocsmáim összes bejelentett bulija: [{ kid, p }]
+  function allPlans() {
+    const out = [];
+    for (const [kid, e] of S.kPlans) if (S.kocsmak.has(kid)) for (const p of e.map.values()) out.push({ kid, p });
+    return out;
+  }
+  function planFor(code) {
+    for (const [kid, e] of S.kPlans) { if (!S.kocsmak.has(kid)) continue; const p = e.map.get(code); if (p) return { kid, p }; }
+    return null;
+  }
+  function rsvpEvent(code) { return S.events.get("p_" + code) || null; }
+  // A buli-dokumentum időpontja (plan), ha érvényes.
+  function planOfMeta(m) {
+    const p = m && m.plan && typeof m.plan === "object" ? m.plan : null;
+    if (!p || typeof p.from !== "string" || !DAY_RE.test(p.from)) return null;
+    let to = typeof p.to === "string" && DAY_RE.test(p.to) ? p.to : p.from;
+    if (to < p.from) to = p.from;
+    return { from: p.from, to, time: planTime(p.time), by: typeof p.by === "string" ? p.by : "", kid: typeof p.kid === "string" && KID_RE.test(p.kid) ? p.kid : null,
+      place: cleanLine(typeof p.place === "string" ? p.place : "", PLACE_MAX) };
+  }
+  // A bejelentett bulik, amelyekre jövök, és amelyek ezen a napon vannak (a legkorábban kezdődő elöl).
+  function rsvpsOn(day) {
+    return [...S.events.values()].filter(e => e.src === "plan" && e.party && e.from <= day && day <= e.to)
+      .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : planStart(a.from, a.time) - planStart(b.from, b.time) || a.createdAt - b.createdAt));
+  }
+  // Ha a bejelentő módosította vagy lemondta a bulit, a naptáramban lévő példányt is igazítjuk.
+  // Kocsmás bulinál a kocsma élő adataiból; különben munkamenetenként egyszer a buli dokumentumából.
+  let rsvpTimer = null;
+  function scheduleRsvpSync() { clearTimeout(rsvpTimer); rsvpTimer = setTimeout(syncRsvps, 1500); }
+  async function syncRsvps() {
+    if (S.phase !== "ready" || !canEdit() || !S.eventsSynced || typeof S.backend.saveEvent !== "function") return;
+    if (syncBusy) { syncAgain = true; return; }
+    syncBusy = true;
+    try { await syncRsvpsRun(); } finally { syncBusy = false; }
+    if (syncAgain) { syncAgain = false; scheduleRsvpSync(); }
+  }
+  let syncBusy = false, syncAgain = false;
+  async function syncRsvpsRun() {
+    const t = todayKey();
+    for (const [id, e] of [...S.events]) {
+      if (e.src !== "plan" || !e.party || e.to < t) continue;
+      const kp = e.kid ? S.kPlans.get(e.kid) : null;
+      if (kp && kp.server) {
+        const p = kp.map.get(e.party);
+        if (p) {
+          if (p.from !== e.from || p.to !== e.to || p.time !== e.time || p.name !== e.title || (p.place || "") !== (e.place || "")) {
+            const data = Object.assign(eventOut(e), { title: p.name, from: p.from, to: p.to, time: p.time, place: p.place || "", updatedAt: Date.now() });
+            Promise.resolve().then(() => S.backend.saveEvent(id, data).done).catch(() => {});
+          }
+          continue;
+        }
+      } else if (S.rsvpChecked.has(id)) continue;
+      S.rsvpChecked.add(id);
+      let m;
+      try { m = await S.backend.getPartyMetaFresh(e.party); } catch (err) { S.rsvpChecked.delete(id); continue; }
+      if (!S.events.has(id)) continue;
+      const pl = planOfMeta(m);
+      if (!pl) {
+        Promise.resolve().then(() => S.backend.deleteEvent(id)).catch(() => {});
+        toast("Elmaradt: „" + e.title + "”. A bejelentője lemondta, ezért kivettem a naptáradból.");
+        continue;
+      }
+      const name = m && typeof m.name === "string" ? cleanPartyName(m.name) : "";
+      if (pl.from !== e.from || pl.to !== e.to || pl.time !== e.time || (name && name !== e.title) || pl.place !== (e.place || "")) {
+        const data = Object.assign(eventOut(e), { title: name || e.title, from: pl.from, to: pl.to, time: pl.time, place: pl.place, updatedAt: Date.now() });
+        Promise.resolve().then(() => S.backend.saveEvent(id, data).done).catch(() => {});
+      }
+    }
+    // A meghívók munkamenetenként egyszer: ha a bulit lemondták, a meghívó eltűnik; ha módosult, a friss adatokat
+    // mutatjuk (a meghívó dokumentumát csak a küldője írhatja, ezért itt csak a memóriában igazítjuk).
+    for (const [code, v] of [...S.pinvites]) {
+      const key = "inv|" + code;
+      if (S.rsvpChecked.has(key) || S.events.has("p_" + code)) continue;
+      S.rsvpChecked.add(key);
+      let m;
+      try { m = await S.backend.getPartyMetaFresh(code); } catch (err) { S.rsvpChecked.delete(key); continue; }
+      const pl = planOfMeta(m);
+      if (!pl) {
+        if (S.pinvites.has(code)) {
+          S.pinvites.delete(code);
+          Promise.resolve().then(() => S.backend.dismissPInvite(code)).catch(() => {});
+          if (v.to >= t) toast("Elmaradt: „" + v.name + "”. A meghívót kivettem.");
+          renderAll();
+        }
+        continue;
+      }
+      const name = m && typeof m.name === "string" ? cleanPartyName(m.name) : "";
+      const cur = S.pinvites.get(code);
+      if (cur && (cur.from !== pl.from || cur.to !== pl.to || cur.time !== pl.time || cur.place !== pl.place || (name && cur.name !== name))) {
+        S.pinvites.set(code, Object.assign({}, cur, { from: pl.from, to: pl.to, time: pl.time, place: pl.place, name: name || cur.name }));
+        renderAll();
+      }
+    }
+  }
+  function eventOut(e) {
+    return { title: e.title, from: e.from, to: e.to, time: e.time || null, note: e.note || "", place: e.place || "", src: e.src, party: e.party || null, kid: e.kid || null,
+      createdAt: e.createdAt || Date.now(), updatedAt: e.updatedAt || Date.now() };
+  }
+  /* Bejelentett buli a kezdéskor (ha a bejelentő nem adott meg időpontot, reggel 6-kor): ha jövök rá, és a mai napom még
+     nem tartozik bulihoz, az app megnyitásakor (vagy ha nyitva van, a kezdés után félpercen belül) a mai napom ehhez a
+     bulihoz kerül. A több napos buli további napjain már reggel 6-tól. Naponta egyszer próbálja: ha utána kiveszem a
+     napot a buliból, nem rakja vissza. Ha már másik buliban vagyok, nem írja felül. */
+  function autoLoad() {
+    try { const o = JSON.parse(lsGet("masnaplo-autostart") || "null"); if (o && o.uid === S.myId && o.d && typeof o.d === "object") return o.d; } catch (e) {}
+    return {};
+  }
+  function autoSave(d) {
+    const o = {};
+    for (const k of Object.keys(d).filter(k => DAY_RE.test(k)).sort().slice(-60)) o[k] = d[k];
+    lsSet("masnaplo-autostart", JSON.stringify({ uid: S.myId, d: o }));
+  }
+  let autoTimer = null;
+  function scheduleAutoStart() { clearTimeout(autoTimer); autoTimer = setTimeout(autoStartPlans, 300); }
+  async function autoStartPlans() {
+    if (S.phase !== "ready" || !canEdit() || !S.eventsLoaded || !S.daysSynced || !S.migrationDone || S.autoBusy) return;
+    const t = todayKey();
+    const list = rsvpsOn(t);
+    if (!list.length) return;
+    const done = autoLoad();
+    if (done[t]) return;
+    // csak a már elkezdődött buli számít (a kezdés előtt nem jelöljük késznek a napot: a félperces frissítés újra megnézi)
+    const now = Date.now();
+    const e = list.find(x => x.from < t || planStart(x.from, x.time).getTime() <= now);
+    if (!e) return;
+    done[t] = e.party;
+    autoSave(done);
+    if (todayParty()) return;
+    S.autoBusy = true;
+    try {
+      if (await assignDay(t, e.party)) toast("Ma van a(z) „" + e.title + "” buli: a mai napod ehhez a bulihoz került.");
+    } finally { S.autoBusy = false; }
   }
   /* ---------- barátok és kocsmák: adatok ---------- */
   function cleanKName(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim().slice(0, KNAME_MAX); }
@@ -1491,6 +1783,7 @@
         if (!data) { if (!fromCache) verifyKocsma(kid); return; }
         S.kRetry.delete(kid);
         S.kocsmak.set(kid, sanitizeKocsma(data));
+        if (!S.kPlanUnsubs.has(kid)) watchKPlans(kid);
         ensureActive();
         syncKVomits();
         if (S.kocsma === kid) maybeClaimKocsma();
@@ -1541,6 +1834,8 @@
     const u = S.kUnsubs.get(kid);
     S.kUnsubs.delete(kid);
     if (u) { try { u(); } catch (e) {} }
+    stopKPlans(kid);
+    S.kPlanFail.delete(kid);
     watchK(kid);
     if (S.kocsma === kid) {
       if (S.kMembersUnsub) { try { S.kMembersUnsub(); } catch (e) {} S.kMembersUnsub = null; }
@@ -1577,6 +1872,7 @@
     const u = S.kUnsubs.get(kid);
     S.kUnsubs.delete(kid);
     if (u) { try { u(); } catch (e) {} }
+    stopKPlans(kid);
     S.kocsmak.delete(kid);
     if (S.kocsma === kid) setActiveKocsma(null);
   }
@@ -2247,6 +2543,19 @@
     // Egy már ismert buli kódja a címben (pl. a korábbi változat oda írta a megnyitott bulit): csak megnyitjuk,
     // és onnan egy gombbal a mai nap is hozzárendelhető. Ismeretlen kódnál a meghívó lapot mutatjuk.
     if (loadParties().some(p => p.code === code)) { openParty(code); return; }
+    openInvite(code);
+  }
+  // Előre bejelentett, még el nem kezdődött buli meghívója: a bejelentést mutatjuk (Jövök), különben a csatlakozást.
+  async function openInvite(code) {
+    let m = null;
+    try { m = await S.backend.getPartyMeta(code); } catch (e) {}
+    if (S.sheet || S.phase !== "ready") return;
+    const pl = planOfMeta(m);
+    if (pl && pl.from > todayKey()) {
+      if (m && typeof m.name === "string" && cleanPartyName(m.name)) partyNames.set(code, cleanPartyName(m.name));
+      openSheet({ type: "planInfo", code });
+      return;
+    }
     openSheet({ type: "join", day: todayKey(), mode: "code", code, invite: true });
   }
   async function startData() {
@@ -2261,14 +2570,17 @@
       if (u.searchParams.has("buli") || u.searchParams.has("kocsma")) {
         u.searchParams.delete("buli");
         u.searchParams.delete("kocsma");
-        history.replaceState(null, "", u.toString());
+        history.replaceState(history.state, "", u.toString());
       }
     } catch (e) {}
     restoreParties();
     subscribeStats();
     subscribeDays();
     subscribeGames();
+    subscribeEvents();
+    subscribePInvites();
     subscribePrivate();
+    startPush();
     subscribeMeta();
     syncKocsmak();
     subscribeSocial();
@@ -2288,6 +2600,9 @@
     scheduleVomits("all");
     maybeScanOrphans();
     maybeMigrateGames();
+    scheduleAutoStart();
+    scheduleRsvpSync();
+    scheduleReminderSync();
   }
 
   /* ---------- ikonok ---------- */
@@ -2381,7 +2696,7 @@
       const inner = el("div", { class: "nav-inner" });
       for (const n of NAV) {
         const ico = n.icon ? iconSpan(n.icon, "nav-ico") : el("span", { class: "nav-ico" }, el("span", { class: "avatar sm nav-avatar", "aria-hidden": "true" }));
-        const dot = n.tab === "profile" || n.tab === "kocsma" ? el("span", { class: "nav-dot", hidden: true, "aria-hidden": "true" }) : null;
+        const dot = n.tab === "profile" || n.tab === "kocsma" || n.tab === "calendar" ? el("span", { class: "nav-dot", hidden: true, "aria-hidden": "true" }) : null;
         inner.append(el("button", { type: "button", class: "nav-btn" + (n.center ? " center" : ""), "data-tab": n.tab, onclick: () => setTab(n.tab) },
           ico, el("span", { class: "nav-text", text: n.text }), dot));
       }
@@ -2414,14 +2729,15 @@
         av.style.color = inkOn(bg);
       }
       // Jelzőpötty: új barátkérés (Profil), meghívó vagy olvasatlan üzenet (Kocsma).
-      const dots = { profile: ready ? S.reqIn.size : 0, kocsma: ready ? pendingInvites().length + unreadCount() : 0 };
+      const dots = { profile: ready ? S.reqIn.size : 0, kocsma: ready ? pendingInvites().length + unreadCount() : 0,
+        calendar: ready && S.tab !== "calendar" ? newPlansCount() : 0 };
+      const names = { profile: ["Profil", ", új barátkérés"], kocsma: ["Kocsma", ", újdonság"], calendar: ["Naptár", ", új bejelentett buli"] };
       for (const [tab, n] of Object.entries(dots)) {
         const b = nav.querySelector('.nav-btn[data-tab="' + tab + '"]');
         const d = b && b.querySelector(".nav-dot");
         if (!d) continue;
         d.hidden = !n;
-        const base = tab === "profile" ? "Profil" : "Kocsma";
-        b.setAttribute("aria-label", n ? base + (tab === "profile" ? ", új barátkérés" : ", újdonság") : base);
+        b.setAttribute("aria-label", names[tab][0] + (n ? names[tab][1] : ""));
       }
     }
     const fab = $("#fab");
@@ -2440,12 +2756,120 @@
     window.scrollTo(0, 0);
   }
 
+
+  /* ---------- a telefon „vissza” gombja ----------
+     Az app a böngésző előzményeibe (history) teszi a lépéseit: fülváltás, egy lap (pl. a +), egy alképernyő (chat, egy
+     buli, egy ember profilja). A telefon vissza gombja (Androidon a háromszög) így az app előző lapjára visz, és csak a
+     legelején lép ki az appból. A HIST.stack a mi bejegyzéseink listája: { k: "tab", prev, tab } | { k: "sub", tab } |
+     { k: "sheet" }. Minden rajzolás után összevetjük az app állapotával (navSync): ha mélyebbre mentünk, új bejegyzés
+     (a koppintással együtt, így a böngésző nem hagyja ki), ha a képernyőn lévő gombbal léptünk vissza, a fölösleges
+     bejegyzéseket visszalépéssel töröljük. A vissza gomb (popstate) egyszerre egy lépést von vissza (navUndo). */
+  const HIST = { stack: [], tab: null, busy: false, expect: null, resync: false, timer: null, base: 0, scroll: false };
+  try { const st = history.state; if (st && typeof st.mnav === "number") HIST.base = st.mnav; } catch (e) {}
+  function histDepth(st) { return (st && typeof st.mnav === "number" ? st.mnav : 0) - HIST.base; }
+  function sheetDepth(sh) { let n = 0; for (let x = sh; x && n < 20; x = x.back) n++; return n; }
+  // A fülön belüli alképernyők száma, a képernyőn lévő Vissza gombok sorrendjében.
+  function subDepth() {
+    if (S.tab === "kocsma") {
+      let n = 0;
+      if (S.kScreen === "chat" && activeK()) n++;
+      if (S.partyOpen) n += S.person ? 2 : 1;
+      else if (S.person && S.party) n++;
+      else if (S.kUser) n++;
+      return n;
+    }
+    if (S.tab === "profile") return S.profUser ? 1 : 0;
+    return 0;
+  }
+  function subBack() {
+    if (S.tab === "kocsma") {
+      if (S.kScreen === "chat" && activeK()) { S.kScreen = null; return; }
+      if (S.partyOpen) { if (S.person) S.person = null; else { S.partyOpen = null; S.person = null; } return; }
+      if (S.person && S.party) { S.person = null; return; }
+      if (S.kUser) S.kUser = null;
+    } else if (S.tab === "profile") S.profUser = null;
+  }
+  function navWant() {
+    const want = HIST.stack.slice();
+    while (want.length && want[want.length - 1].k === "sheet") want.pop();
+    if (S.phase === "ready") {
+      const cur = HIST.tab === null ? S.tab : HIST.tab;
+      if (S.tab !== cur) want.push({ k: "tab", prev: cur, tab: S.tab });
+      else while (want.length && want[want.length - 1].k === "sub" && want[want.length - 1].tab === S.tab) want.pop();
+      for (let i = subDepth(); i > 0; i--) want.push({ k: "sub", tab: S.tab });
+    } else want.length = 0;
+    for (let i = S.sheet ? sheetDepth(S.sheet) : 0; i > 0; i--) want.push({ k: "sheet" });
+    return want;
+  }
+  function navSync() {
+    if (HIST.busy) return;
+    if (HIST.expect !== null) { HIST.resync = true; return; }
+    const want = navWant();
+    const st = HIST.stack;
+    let p = 0;
+    while (p < st.length && p < want.length && st[p].k === want[p].k && st[p].tab === want[p].tab && st[p].prev === want[p].prev) p++;
+    const back = st.length - p;
+    if (back > 0) {
+      // Visszalépünk a közös részig; az új bejegyzéseket a visszalépés után (popstate) tesszük fel.
+      HIST.stack = st.slice(0, p);
+      HIST.expect = p;
+      clearTimeout(HIST.timer);
+      HIST.timer = setTimeout(() => { if (HIST.expect !== null) { HIST.expect = null; navSync(); } }, 1200);
+      try { history.go(-back); } catch (e) { HIST.expect = null; }
+      return;
+    }
+    // A Chrome kihagyja (és a vissza gombbal átugorja) azokat a bejegyzéseket, amelyeket az oldal felhasználói érintés
+    // nélkül tett fel. Ezért amíg a felhasználó egyszer sem koppintott (pl. a meghívó link azonnal nyitott lapjánál),
+    // nem teszünk fel bejegyzést; az első koppintásnál az akkori állapot kerül fel.
+    if (p < want.length && navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
+    HIST.tab = S.phase === "ready" ? S.tab : null;
+    for (const e of want.slice(p)) {
+      HIST.stack.push(e);
+      try { history.pushState({ mnav: HIST.base + HIST.stack.length }, ""); } catch (err) {}
+    }
+  }
+  function navUndo(e) {
+    if (e.k === "sheet") {
+      if (S.sheet && S.sheet.back) openSheet(S.sheet.back); else closeSheet();
+      return;
+    }
+    if (S.sheet) closeSheet();
+    if (e.k === "sub") { if (e.tab === S.tab) { subBack(); S.chartTip = null; HIST.scroll = true; } return; }
+    if (e.k === "tab" && TABS.includes(e.prev)) { S.tab = e.prev; S.chartTip = null; HIST.scroll = true; }
+  }
+  window.addEventListener("popstate", (ev) => {
+    const d = histDepth(ev.state);
+    if (HIST.expect !== null) {
+      clearTimeout(HIST.timer);
+      const mine = d === HIST.expect;
+      HIST.expect = null;
+      HIST.resync = false;
+      if (mine) { if (S.phase === "ready") renderAll(); else navSync(); return; }
+    }
+    // Az újratöltés előtti, már semmihez sem tartozó bejegyzések: továbblépünk rajtuk (a legelején kilép az appból).
+    if (d < 0) { try { history.back(); } catch (e) {} return; }
+    if (d > HIST.stack.length) {
+      HIST.expect = HIST.stack.length;
+      try { history.go(HIST.stack.length - d); } catch (e) { HIST.expect = null; }
+      return;
+    }
+    if (d === HIST.stack.length) return;
+    HIST.busy = true;
+    HIST.scroll = false;
+    try { while (HIST.stack.length > d) navUndo(HIST.stack.pop()); }
+    finally { HIST.busy = false; }
+    HIST.tab = S.phase === "ready" ? S.tab : null;
+    if (S.phase === "ready") renderAll(); else navSync();
+    if (HIST.scroll) window.scrollTo(0, 0);
+  });
+
   /* ---------- megjelenítés ---------- */
   function renderAll() {
     syncParty();
     renderChrome();
     renderMain();
     renderSheet();
+    navSync();
   }
   function messageView(title, text) {
     return el("section", {}, el("h2", { class: "view-title cond", text: title }), el("p", { text }));
@@ -2579,9 +3003,14 @@
     wrap.append(todayBar());
     const kp = k ? kPartyBanner(k) : null;
     if (kp) wrap.append(kp);
+    for (const c of planTodayCards(k, kp ? kPartyToday(k).code : null)) wrap.append(c);
+    const pic = pInvitesCard();
+    if (pic) wrap.append(pic);
+    for (const c of tomorrowCards(k)) wrap.append(c);
     const tp = S.daysLoaded ? todayParty() : null;
     if (!S.daysLoaded) wrap.append(el("p", { class: "muted", text: "Betöltés…" }));
     else if (tp) wrap.append(partyView(tp, true));
+    if (k) wrap.append(kPlansSection(k));
     if (k) wrap.append(monthRanking());
     if (S.daysLoaded && !tp) wrap.append(noPartyCard());
     if (!k) wrap.append(kocsmaIntro());
@@ -2885,6 +3314,114 @@
       el("h3", { class: "feed-title cond", text: partyName(p.code) }),
       el("p", { class: "muted", text: (p.by ? "Indította: " + userName(p.by) + ". " : "") + "Ha csatlakozol, a mai napod ehhez a bulihoz kerül." }),
       el("button", { type: "button", class: "btn wide", disabled: !canEdit(), onclick: () => joinKParty(k) }, "Csatlakozom"));
+  }
+  // Ma van egy bejelentett buli, amire jövök (vagy ami a kocsmámban van), de a mai napom nem abban van: felajánljuk.
+  function planTodayCards(k, skip) {
+    const out = [];
+    if (!S.daysLoaded || !S.eventsLoaded) return out;
+    const t = todayKey();
+    const tp = todayParty();
+    const seen = new Set(skip ? [skip] : []);
+    const card = (code, name, eyebrow, text) => {
+      seen.add(code);
+      return el("section", { class: "card kparty" },
+        el("p", { class: "eyebrow", text: eyebrow }),
+        el("h3", { class: "feed-title cond", text: name }),
+        el("p", { class: "muted", text: text + (tp ? " A mai napod most a(z) „" + partyName(tp) + "” bulihoz tartozik." : "") }),
+        el("div", { class: "btn-row" },
+          el("button", { type: "button", class: "btn", disabled: !canEdit(), onclick: async () => joinPlanToday(await planInfoData(code)) }, "Csatlakozom"),
+          el("button", { type: "button", class: "btn secondary", onclick: () => openSheet({ type: "planInfo", code }) }, "Részletek")));
+    };
+    for (const e of rsvpsOn(t)) {
+      if (seen.has(e.party) || tp === e.party) continue;
+      out.push(card(e.party, e.title, "Ma van a buli, amire jössz", e.from === t ? "Bejelentett buli, kezdés: " + tLabel(e.time) + "." : "Bejelentett buli."));
+    }
+    const kp = k && S.kPlans.get(S.kocsma);
+    if (kp) {
+      for (const p of kp.map.values()) {
+        if (p.from > t || p.to < t || seen.has(p.code) || tp === p.code) continue;
+        out.push(card(p.code, p.name, "Ma bejelentett buli van a kocsmában", (p.from === t ? "Kezdés: " + tLabel(p.time) + ". " : "") + goingList(S.kocsma, p).length + " fő jelezte, hogy jön."));
+      }
+    }
+    return out;
+  }
+  // Bulimeghívók a barátaimtól (a Kocsma fülön, mint a kocsma-meghívók).
+  function pInvitesCard() {
+    if (!S.pinvLoaded || !S.eventsLoaded) return null;
+    const list = openPInvites();
+    if (!list.length) return null;
+    const sec = el("section", { class: "card invites pinvites" }, el("h3", { class: "feed-title cond", text: list.length > 1 ? "Bulimeghívók" : "Bulimeghívó" }));
+    for (const [code, v] of list.slice(0, 5)) {
+      sec.append(el("div", { class: "invite-row" },
+        el("span", { class: "ir-text" },
+          el("span", { class: "ir-name", text: v.name }),
+          el("span", { class: "ir-sub", text: userName(v.by) + " meghívott · " + whenPlan(v.from, v.to, v.time) + (v.place ? " · " + v.place : "") })),
+        el("button", { type: "button", class: "btn small", onclick: () => openSheet({ type: "planInfo", code }) }, "Megnézem"),
+        el("button", { type: "button", class: "del", "aria-label": v.name + ": meghívó elutasítása", onclick: () => declinePInvite(code) }, "×")));
+    }
+    if (list.length > 5) sec.append(el("p", { class: "muted small", text: "És még " + (list.length - 5) + " a Naptárban." }));
+    return sec;
+  }
+  // Holnap kezdődő buli: amire jövök, vagy ami a kocsmámban be van jelentve (a meghívók a fenti kártyán vannak).
+  function tomorrowCards(k) {
+    const out = [];
+    if (!S.eventsLoaded) return out;
+    const t1 = shiftDay(todayKey(), 1);
+    const seen = new Set();
+    const card = (code, name, place, text, btn) => {
+      seen.add(code);
+      return el("section", { class: "card kparty tomorrow" },
+        el("p", { class: "eyebrow", text: "Holnap" }),
+        el("h3", { class: "feed-title cond", text: name }),
+        el("p", { class: "muted", text: (place ? place + " · " : "") + text }),
+        el("div", { class: "btn-row" }, btn,
+          el("button", { type: "button", class: "btn secondary", onclick: () => openSheet({ type: "planInfo", code }) }, "Részletek")));
+    };
+    for (const e of S.events.values()) {
+      if (e.src !== "plan" || !e.party || e.from !== t1 || seen.has(e.party)) continue;
+      const kp = e.kid ? planFor(e.party) : null;
+      out.push(card(e.party, e.title, e.place, "Ott leszel." + (kp ? " " + goingList(kp.kid, kp.p).length + " fő jön." : "") + " Kezdés: " + tLabel(e.time) + ", ekkor a napod magától ide kerül.",
+        el("a", { class: "btn gcal-link", href: gcalLink({ code: e.party, name: e.title, from: e.from, to: e.to, time: e.time, place: e.place }), target: "_blank", rel: "noopener" }, "Google Naptárba")));
+    }
+    const kp = k && S.kPlans.get(S.kocsma);
+    if (kp) {
+      for (const p of kp.map.values()) {
+        if (p.from !== t1 || seen.has(p.code) || S.events.has("p_" + p.code)) continue;
+        out.push(card(p.code, p.name, p.place, "Bejelentett buli a kocsmában, kezdés: " + tLabel(p.time) + ". " + goingList(S.kocsma, p).length + " fő jön.",
+          el("button", { type: "button", class: "btn", disabled: !canEdit(), onclick: async () => setGoing(await planInfoData(p.code), true, null) }, "Jövök")));
+      }
+    }
+    return out;
+  }
+  // A kocsma bejelentett bulijai (a mai és a későbbiek).
+  function kPlansSection(k) {
+    const sec = el("section", { class: "kplans" });
+    sec.append(el("div", { class: "sec-head" },
+      el("h3", { class: "feed-title cond", text: "Bejelentett bulik" }),
+      el("button", { type: "button", class: "btn secondary small", disabled: !canEdit(), onclick: () => openSheet({ type: "plan", kid: S.kocsma, day: todayKey() }) }, "Bejelentés")));
+    const kp = S.kPlans.get(S.kocsma);
+    if (!kp) { sec.append(el("p", { class: "muted", text: S.plansError ? RULES_MSG : "Betöltés…" })); return sec; }
+    const t = todayKey();
+    const list = [...kp.map.values()].filter(p => p.to >= t).sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.at - b.at));
+    if (!list.length) {
+      sec.append(el("p", { class: "muted", text: "Nincs bejelentett buli. Jelents be egyet előre: a tagok egy koppintással jelezhetik, hogy jönnek, és aki jön, annak a napja a kezdéskor magától a buliba kerül." }));
+      return sec;
+    }
+    const ul = el("ul", { class: "party-list" });
+    for (const p of list.slice(0, 8)) {
+      const me = p.going.has(S.myId) || !!rsvpEvent(p.code);
+      const n = goingList(S.kocsma, p).length;
+      ul.append(el("li", { class: "party-item" },
+        el("button", { type: "button", class: "party-open", onclick: () => openSheet({ type: "planInfo", code: p.code }) },
+          el("span", { class: "pi-name", text: p.name }),
+          el("span", { class: "pi-sub", text: whenPlan(p.from, p.to, p.time) + (p.place ? " · " + p.place : "") + " · " + n + " jön" })),
+        me ? el("span", { class: "gc-tag on", text: "Jössz" })
+          : el("button", { type: "button", class: "btn small", disabled: !canEdit(),
+            onclick: async () => setGoing(await planInfoData(p.code), true, null) }, "Jövök")));
+    }
+    sec.append(ul);
+    if (list.length > 8) sec.append(el("p", { class: "muted small", text: "És még " + (list.length - 8) + " későbbi a Naptárban." }));
+    return sec;
   }
   function monthRanking() {
     const ym = S.kMonth || curMonth();
@@ -3581,6 +4118,8 @@
     sec.append(el("div", { class: "set-block" },
       el("span", { class: "sr-title", text: "Mértékegység" }), seg,
       el("span", { class: "sr-sub", text: "Metrikus: cl, dl, l. Imperial: brit fl oz és pint. Egy adag: rövid 4 cl, bor 1 dl, sör 5 dl, víz vagy üdítő 3 dl." })));
+    const pb = pushBlock();
+    if (pb) sec.append(pb);
     sec.append(row("Felhasználási feltételek", null, () => openSheet({ type: "terms" })));
     sec.append(row("Adatkezelési tájékoztató", null, () => openSheet({ type: "privacy" })));
     if (S.isOwner) {
@@ -3835,18 +4374,1213 @@
       el("p", { class: "lead", text: lead }),
       el("ul", { class: "soon-list" }, ...items.map(t => el("li", { text: t }))));
   }
-  function calendarView() {
-    return soonView("Naptár", ICON_CAL, "Itt lesznek a bulik és a saját eseményeid, havi és heti nézetben.", [
-      "Buli előre bejelentése egy napra vagy egy időszakra",
-      "A Google Naptárad importálása, csak a te engedélyeddel",
-      "Kocsmás buli: a kocsma minden tagja automatikusan bekerül",
-    ]);
-  }
   function mapView() {
     return soonView("Térkép", ICON_PIN, "Egy földgömbön látod majd, hol ittál. Csak akkor, ha engedélyezed a helymeghatározást, és a helyadataidat csak te látod.", [
       "A közeli ivások egy jelölőbe csoportosítva",
       "Egy jelölőre koppintva: mit, mennyit, mikor",
     ]);
+  }
+
+  /* ---------- emlékeztetők (v17) ----------
+     Aki bekapcsolja (Profil → Beállítások, vagy a buli lapján), annak a telefonja értesítési azonosítót kap a Firebase
+     Cloud Messagingtől (pushTokens/{tid}: {uid, token, lead, at}), és az app a bulikról, amelyekre jön, emlékeztetőt
+     tart fenn a szerveren (reminders/{uid}_{kód}: {uid, code, name, place, start}). Az értesítést egy ütemezett program
+     küldi (tools/emlekezteto, GitHub Actions, 10 percenként), a mi service workerünk jeleníti meg (sw.js „push”). */
+  function vapidKey() { const k = window.MASNAPLO_VAPID_KEY; return typeof k === "string" && k.trim().length > 20 ? k.trim() : ""; }
+  function pushConfigured() { return !!vapidKey(); }
+  // "ok" | "ios" (iPhone-on csak a Főképernyőhöz adott appban, iOS 16.4-től) | "no"
+  function pushSupport() {
+    if ("serviceWorker" in navigator && "Notification" in window && "PushManager" in window) return "ok";
+    return isIOS() && !isStandalone() ? "ios" : "no";
+  }
+  function pushLocal() {
+    try {
+      const v = JSON.parse(localStorage.getItem("masnaplo-push") || "null");
+      if (v && v.uid === S.myId && /^[0-9a-f]{40}$/.test(v.tid)) return v;
+    } catch (e) {}
+    return null;
+  }
+  function pushLocalSave(tid) { lsSet("masnaplo-push", tid ? JSON.stringify({ uid: S.myId, tid }) : null); }
+  // Ezen a telefonon: hány perccel a kezdés előtt (vagy null: kikapcsolva).
+  function pushMine() { const l = pushLocal(); const t = l && S.push.tokens.get(l.tid); return t ? t.lead : null; }
+  function leadText(min) { return min >= 60 ? (min / 60) + " órával" : min + " perccel"; }
+  async function pushTid(token) {
+    const h = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(S.myId + "|" + token)));
+    return Array.from(h.slice(0, 20), b => b.toString(16).padStart(2, "0")).join("");
+  }
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function swRegistration() {
+    if (!("serviceWorker" in navigator)) return null;
+    let reg = null;
+    try { reg = await navigator.serviceWorker.getRegistration(); } catch (e) {}
+    if (!reg && location.protocol === "https:") { try { reg = await navigator.serviceWorker.register("sw.js"); } catch (e) {} }
+    if (reg && !reg.active) {
+      try { reg = (await Promise.race([navigator.serviceWorker.ready, pause(8000).then(() => null)])) || reg; } catch (e) {}
+    }
+    return reg && reg.active ? reg : null;
+  }
+  // A fiókom telefonjainak azonosítói, élőben (ha egy másik telefonon bekapcsolja, ez a telefon is írja az emlékeztetőket).
+  function startPush() {
+    if (S.push.started || !pushConfigured() || !S.backend || typeof S.backend.watchPushTokens !== "function") return;
+    S.push.started = true;
+    try {
+      S.push.unsub = S.backend.watchPushTokens((snap) => {
+        const m = new Map();
+        for (const d of snap.docs) {
+          if (!/^[0-9a-f]{40}$/.test(d.id) || !d.data) continue;
+          m.set(d.id, { lead: PUSH_LEADS.includes(d.data.lead) ? d.data.lead : PUSH_LEAD_DEFAULT, at: num(d.data.at) });
+        }
+        const had = S.push.tokens.size;
+        S.push.tokens = m;
+        if (!snap.fromCache) {
+          const first = !S.push.loaded;
+          S.push.loaded = true;
+          if (had && !m.size) S.push.clean = true;
+          if (!had !== !m.size) S.push.rem = null;   // ki- vagy bekapcsolás után a szerverről olvassuk újra
+          // A megjegyzett azonosító már nincs meg (a küldő törölte, mert a telefon visszavonta, vagy kijelentkezett
+          // egy régebbi munkamenet): ezen a telefonon kikapcsoltnak számít.
+          const l = pushLocal();
+          if (l && !m.has(l.tid) && !S.push.busy) pushLocalSave(null);
+          if (first) refreshPush();
+          scheduleReminderSync(800);
+        }
+        if (S.phase === "ready") renderAll();
+      }, (e) => { console.error(e); });
+    } catch (e) { console.error(e); }
+  }
+  // Induláskor egyszer: a token megváltozhat (a böngésző frissíti), és ha az értesítést közben letiltották, kikapcsoljuk.
+  async function refreshPush() {
+    const l = pushLocal();
+    if (!l || !S.push.tokens.has(l.tid) || pushSupport() !== "ok") return;
+    if (Notification.permission === "denied") { await disablePush(true); return; }
+    if (Notification.permission !== "granted") return;
+    try {
+      const reg = await swRegistration();
+      if (!reg) return;
+      const token = await S.backend.pushToken(vapidKey(), reg);
+      if (!token) return;
+      const tid = await pushTid(token);
+      const cur = S.push.tokens.get(l.tid);
+      if (!cur) return;
+      if (tid !== l.tid) {
+        if (S.push.busy) return;
+        S.push.busy = true;
+        try {
+          pushLocalSave(tid);
+          try { await S.backend.savePushToken(tid, token, cur.lead); }
+          catch (e) { pushLocalSave(l.tid); throw e; }
+          try { await S.backend.deletePushToken(l.tid); } catch (e) {}
+        } finally { S.push.busy = false; }
+      } else if (Date.now() - cur.at > 7 * 864e5) {
+        await S.backend.savePushToken(tid, token, cur.lead);   // „még él” jelzés
+      }
+    } catch (e) { console.error(e); }
+  }
+  async function enablePush(lead, s) {
+    if (S.push.busy || !canEdit()) return;
+    const sup = pushSupport();
+    if (sup !== "ok") {
+      toast(sup === "ios" ? "iPhone-on az emlékeztető csak a Főképernyőhöz adott appban működik (iOS 16.4 vagy újabb)." : "Ez a böngésző nem tud értesítést fogadni.");
+      return;
+    }
+    S.push.busy = true;
+    renderAll();
+    let ok = false;
+    try {
+      let perm = Notification.permission;
+      if (perm !== "granted") perm = await Notification.requestPermission();
+      if (perm !== "granted") { toast(perm === "denied" ? PUSH_DENIED : "Az emlékeztetőhöz engedélyezd az értesítéseket."); return; }
+      if (!(await S.backend.pushSupported())) { toast("Ez a böngésző nem tud értesítést fogadni."); return; }
+      const reg = await swRegistration();
+      if (!reg) { toast("Az app háttérszolgáltatása még nem fut. Töltsd újra az oldalt, és próbáld újra."); return; }
+      const token = await S.backend.pushToken(vapidKey(), reg);
+      if (!token) throw new Error("no token");
+      const tid = await pushTid(token);
+      const old = pushLocal();
+      // Előbb a helyi jelzés: ha az app a mentés közben bezárul, a telefon akkor is tudja, hogy nála be van kapcsolva.
+      pushLocalSave(tid);
+      try { await S.backend.savePushToken(tid, token, lead); }
+      catch (e) { pushLocalSave(old ? old.tid : null); throw e; }
+      S.push.tokens.set(tid, { lead, at: Date.now() });
+      if (old && old.tid !== tid) {
+        S.push.tokens.delete(old.tid);
+        try { await S.backend.deletePushToken(old.tid); } catch (e) {}
+      }
+      S.push.rem = null;
+      ok = true;
+      toast("Emlékeztető bekapcsolva: " + leadText(lead) + " a kezdés előtt kapsz értesítést.");
+    } catch (e) {
+      console.error(e);
+      toast(errCode(e) === "permission-denied" ? RULES_MSG : "Nem sikerült bekapcsolni az emlékeztetőt. Nézd meg a netet, és próbáld újra.");
+    } finally {
+      S.push.busy = false;
+      if (ok) scheduleReminderSync(200);
+      renderAll();
+      if (s && S.sheet === s) openSheet(Object.assign({}, s));
+    }
+  }
+  async function changePushLead(lead) {
+    const l = pushLocal();
+    if (!l || !S.push.tokens.has(l.tid)) return enablePush(lead);
+    if (!canEdit()) return;
+    const prev = S.push.tokens.get(l.tid);
+    S.push.tokens.set(l.tid, { lead, at: Date.now() });
+    renderAll();
+    try {
+      await S.backend.setPushLead(l.tid, lead);
+      toast("Emlékeztető: " + leadText(lead) + " a kezdés előtt.");
+    } catch (e) {
+      console.error(e);
+      S.push.tokens.set(l.tid, prev);
+      renderAll();
+      toast("Nem sikerült menteni. Nézd meg a netet.");
+    }
+  }
+  async function disablePush(silent) {
+    const l = pushLocal();
+    if (!l || S.push.busy) return;
+    S.push.busy = true;
+    if (!silent) renderAll();
+    try {
+      await S.backend.deletePushToken(l.tid);
+      pushLocalSave(null);
+      S.push.tokens.delete(l.tid);
+      if (!S.push.tokens.size) { S.push.clean = true; S.push.rem = null; }
+      await Promise.race([S.backend.pushDeleteToken(), pause(4000)]);
+      if (!silent) toast("Emlékeztető kikapcsolva ezen a telefonon.");
+    } catch (e) {
+      console.error(e);
+      if (!silent) toast("Nem sikerült kikapcsolni. Nézd meg a netet.");
+    } finally {
+      S.push.busy = false;
+      scheduleReminderSync(200);
+      renderAll();
+    }
+  }
+  // Kijelentkezéskor: ennek a telefonnak az azonosítója törlődik (más fiók ne kapja meg az emlékeztetőit).
+  async function pushForget() {
+    const l = pushLocal();
+    lsSet("masnaplo-push", null);
+    if (!l || !S.backend) return;
+    try { await Promise.race([S.backend.deletePushToken(l.tid), pause(3000)]); } catch (e) {}
+    // ha ez volt a fiók egyetlen bekapcsolt telefonja, az emlékeztetők is törlődnek
+    if (S.push.tokens.size <= 1) {
+      try {
+        await Promise.race([(async () => { for (const r of await S.backend.myReminders()) if (r && r.code) await S.backend.deleteReminder(r.code); })(), pause(4000)]);
+      } catch (e) {}
+    }
+    try { await Promise.race([S.backend.pushDeleteToken(), pause(3000)]); } catch (e) {}
+  }
+  // Az emlékeztetők a szerveren: minden jövőbeli buli, amelyre jövök (ha a fiókomnak van bekapcsolt telefonja).
+  let remTimer = null;
+  function scheduleReminderSync(ms) {
+    clearTimeout(remTimer);
+    remTimer = setTimeout(() => { syncReminders().catch((e) => console.error(e)); }, ms == null ? 1500 : ms);
+  }
+  async function syncReminders() {
+    const P = S.push;
+    if (!S.backend || !P.loaded || !S.eventsSynced || S.phase !== "ready" || S.readOnly) return;
+    if (!P.tokens.size && !P.clean) return;
+    if (P.remBusy) { P.remAgain = true; return; }
+    P.remBusy = true;
+    try {
+      if (!P.rem) {
+        const m = new Map();
+        for (const r of await S.backend.myReminders()) {
+          if (r && typeof r.code === "string") m.set(r.code, { name: String(r.name || ""), place: String(r.place || ""), start: num(r.start) });
+        }
+        P.rem = m;
+      }
+      const want = new Map();
+      if (P.tokens.size) {
+        const now = Date.now();
+        for (const e of S.events.values()) {
+          if (e.src !== "plan" || !e.party || !/^[a-z0-9-]{3,40}$/.test(e.party)) continue;
+          const start = planStart(e.from, e.time).getTime();
+          if (start <= now) continue;
+          want.set(e.party, { name: (cleanPartyName(e.title) || "Buli").slice(0, 80), place: (e.place || "").slice(0, PLACE_MAX), start });
+        }
+      }
+      for (const [code, w] of want) {
+        const cur = P.rem.get(code);
+        if (cur && cur.name === w.name && cur.place === w.place && cur.start === w.start) continue;
+        await S.backend.setReminder(code, w);
+        P.rem.set(code, w);
+      }
+      for (const code of [...P.rem.keys()]) {
+        if (want.has(code)) continue;
+        await S.backend.deleteReminder(code);
+        P.rem.delete(code);
+      }
+      if (!P.tokens.size) P.clean = false;
+    } catch (e) {
+      console.error(e);
+      P.rem = null;
+    } finally {
+      P.remBusy = false;
+      if (P.remAgain) { P.remAgain = false; scheduleReminderSync(500); }
+    }
+  }
+  // Értesítésre koppintva (a service worker üzen, ha az app már nyitva van): a buli lapja vagy a csatlakozás.
+  function openFromPush(code) {
+    const c = typeof code === "string" && /^[a-z0-9-]{3,40}$/.test(code) ? code : null;
+    if (!c || S.phase !== "ready") return;
+    S.invite = c;
+    if (S.sheet) { closeSheet(); setTimeout(maybeInvite, 700); return; }
+    maybeInvite();
+  }
+  // A Profil beállításai között.
+  function pushBlock() {
+    const title = el("span", { class: "sr-title", text: "Emlékeztető a bulik előtt" });
+    if (!pushConfigured()) {
+      return S.isOwner ? el("div", { class: "set-block push-set" }, title,
+        el("span", { class: "sr-sub warn", text: "Még nincs beállítva (config.js: MASNAPLO_VAPID_KEY, és a küldő program a GitHubon). A lépések a README „Emlékeztetők beállítása” részében vannak." })) : null;
+    }
+    const blk = el("div", { class: "set-block push-set" }, title);
+    const sup = pushSupport();
+    if (sup !== "ok") {
+      blk.append(el("span", { class: "sr-sub", text: sup === "ios"
+        ? "iPhone-on csak a Főképernyőhöz adott appban működik (iOS 16.4 vagy újabb): add hozzá az appot a Főképernyőhöz, és onnan nyisd meg."
+        : "Ez a böngésző nem tud értesítést fogadni. Androidon Chrome-ban működik." }));
+      return blk;
+    }
+    const mine = pushMine() || 0;
+    const busy = S.push.busy || !S.push.loaded;
+    const seg = el("div", { class: "seg push-seg", role: "radiogroup", "aria-label": "Emlékeztető" });
+    const opt = (val, text) => el("button", { type: "button", class: "seg-btn", role: "radio", "aria-checked": mine === val ? "true" : "false", disabled: busy,
+      onclick: () => { if (val === mine) return; if (!val) disablePush(); else if (mine) changePushLead(val); else enablePush(val); } }, text);
+    seg.append(opt(0, "Ki"), opt(30, "30 perc"), opt(60, "1 óra"), opt(120, "2 óra"));
+    blk.append(seg, el("span", { class: "sr-sub", text: S.push.busy ? "Egy pillanat…"
+      : mine ? "Bekapcsolva: " + leadText(mine) + " a kezdés előtt értesítést kapsz ezen a telefonon azokról a bulikról, amelyekre jössz (akkor is, ha az app be van zárva). Néhány perc késéssel is jöhet."
+      : Notification.permission === "denied" ? PUSH_DENIED
+      : "Ezen a telefonon értesítést kapsz a kezdés előtt azokról a bulikról, amelyekre jössz, akkor is, ha az app be van zárva." }));
+    return blk;
+  }
+
+  /* ---------- Naptár fül ---------- */
+  // A naptár a valódi naptári napot mutatja (a „Ma” kiemelés éjfélkor vált); a buli-napok (hajnali 6-tól) a napi naplóból jönnek.
+  function calToday() { return keyOf(new Date()); }
+  const WD_SHORT = ["H", "K", "Sze", "Cs", "P", "Szo", "V"];
+  function weekStart(key) { const d = keyDate(key); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return keyOf(d); }
+  function daySpan(from, to) { return Math.round((keyDate(to).getTime() - keyDate(from).getTime()) / 86400000) + 1; }
+  function dayName(key, withYear) {
+    try {
+      const o = { month: "long", day: "numeric", weekday: "long" };
+      if (withYear) o.year = "numeric";
+      return keyDate(key).toLocaleDateString("hu-HU", o);
+    } catch (e) { return key; }
+  }
+  // „december 12., péntek”, „december 12., péntek – december 14., vasárnap”, időponttal: „… · 20:00”
+  function whenText(from, to, time) {
+    const y = calToday().slice(0, 4);
+    const wy = from.slice(0, 4) !== y || (to && to.slice(0, 4) !== y);
+    let s = dayName(from, wy);
+    if (to && to !== from) s += " – " + dayName(to, wy);
+    if (time) s += " · " + time;
+    return s;
+  }
+  // A bejelentett buli kezdése „óó:pp” alakban (ha nincs megadva: reggel 6).
+  function planTime(v) { return typeof v === "string" && TIME_RE.test(v) ? v : PLAN_TIME_DEFAULT; }
+  // A kezdés pillanata (helyi idő). A bulinap reggel 6-tól másnap reggel 6-ig tart, ezért a 6 óra előtti időpont az első
+  // nap utáni éjszaka (péntek 01:00 = szombat hajnali 1 óra).
+  function planStart(from, time) {
+    const p = from.split("-").map(Number);
+    const hm = planTime(time).split(":").map(Number);
+    return new Date(p[0], p[1] - 1, p[2] + (hm[0] < DAY_START_HOUR ? 1 : 0), hm[0], hm[1]);
+  }
+  // A buli vége: az utolsó bulinap vége (másnap reggel 6).
+  function planEnd(to) { const p = to.split("-").map(Number); return new Date(p[0], p[1] - 1, p[2] + 1, DAY_START_HOUR, 0); }
+  // „20:00”, éjfél után: „éjjel 01:00” (az első nap éjszakáján)
+  function tLabel(time) { const t = planTime(time); return (Number(t.slice(0, 2)) < DAY_START_HOUR ? "éjjel " : "") + t; }
+  // „december 12., péntek · 20:00”, több napos bulinál a kezdés az első nap mellett: „… péntek · 20:00 – december 14., vasárnap”
+  function whenPlan(from, to, time) {
+    const y = calToday().slice(0, 4);
+    const wy = from.slice(0, 4) !== y || (to && to.slice(0, 4) !== y);
+    let s = dayName(from, wy) + " · " + tLabel(time);
+    if (to && to !== from) s += " – " + dayName(to, wy);
+    return s;
+  }
+  function kName(kid) { const k = S.kocsmak.get(kid); return k ? k.name : ""; }
+  function goingList(kid, p) {
+    const ids = [...p.going];
+    const mem = S.kocsma === kid && S.kMembersLoaded ? S.kMembers : null;
+    return (mem ? ids.filter(u => mem.has(u)) : ids).sort(byName);
+  }
+  // Egy nap elemei: saját események (köztük a bejelentett bulik, amelyekre jövök), és a kocsmáim bejelentett
+  // bulijai, amelyekre még nem jelentkeztem.
+  function calItems(day) {
+    const items = [];
+    const mine = new Set();
+    for (const [id, e] of S.events) {
+      if (e.from > day || e.to < day) continue;
+      items.push({ kind: e.src === "plan" ? "rsvp" : "ev", id, e, title: e.title, time: e.src === "plan" ? (e.from === day ? planTime(e.time) : null) : e.time });
+      if (e.party) mine.add(e.party);
+    }
+    for (const { kid, p } of allPlans()) {
+      if (p.from > day || p.to < day || mine.has(p.code)) continue;
+      items.push({ kind: "plan", kid, p, title: p.name, time: p.from === day ? p.time : null });
+      mine.add(p.code);
+    }
+    for (const [code, v] of openPInvites()) {
+      if (v.from > day || v.to < day || mine.has(code)) continue;
+      items.push({ kind: "inv", code, v, title: v.name, time: v.from === day ? v.time : null });
+    }
+    items.sort((a, b) => ((a.time || "") < (b.time || "") ? -1 : (a.time || "") > (b.time || "") ? 1 : a.title.localeCompare(b.title, "hu")));
+    return items;
+  }
+  // Napi jelzések egy időszakra: { nap: { ev, party, drink } }
+  function calMarks(fromKey, toKey) {
+    const out = {};
+    const mark = (k, f) => { (out[k] || (out[k] = {}))[f] = true; };
+    const each = (from, to, f) => {
+      let k = from < fromKey ? fromKey : from;
+      const end = to > toKey ? toKey : to;
+      for (let i = 0; k <= end && i < 62; i++, k = shiftDay(k, 1)) mark(k, f);
+    };
+    const mine = new Set();
+    for (const e of S.events.values()) { each(e.from, e.to, e.src === "plan" ? "party" : "ev"); if (e.party) mine.add(e.party); }
+    for (const { p } of allPlans()) if (!mine.has(p.code)) { each(p.from, p.to, "plan"); mine.add(p.code); }
+    for (const [code, v] of openPInvites()) if (!mine.has(code)) each(v.from, v.to, "plan");
+    for (const [k, d] of S.days) if (k >= fromKey && k <= toKey && (d.party || CATS.some(c => dayCount(d, c.id) > 0))) mark(k, "drink");
+    return out;
+  }
+  function calSelected() {
+    const sel = S.calSel && DAY_RE.test(S.calSel) ? S.calSel : calToday();
+    return sel;
+  }
+  function calSelect(key) {
+    S.calSel = key;
+    S.calMonth = key.slice(0, 7);
+    renderAll();
+  }
+  function markPlansSeen() {
+    let top = 0;
+    for (const { p } of allPlans()) if (p.at > top) top = p.at;
+    for (const v of S.pinvites.values()) if (v.at > top) top = v.at;
+    if (top > plansSeen()) lsSet("masnaplo-plans-seen", JSON.stringify({ uid: S.myId, t: top }));
+  }
+  function plansSeen() {
+    try { const o = JSON.parse(lsGet("masnaplo-plans-seen") || "null"); if (o && o.uid === S.myId) return num(o.t); } catch (e) {}
+    return 0;
+  }
+  // Új bejelentett buli a kocsmáimban, amit még nem láttam a naptárban (jelzőpötty a Naptár gombon).
+  function newPlansCount() {
+    const seen = plansSeen();
+    const t = todayKey();
+    let n = 0;
+    for (const { p } of allPlans()) if (p.to >= t && p.by !== S.myId && p.at > seen && !p.going.has(S.myId)) n++;
+    for (const [, v] of openPInvites()) if (v.at > seen) n++;
+    return n;
+  }
+  function calendarView() {
+    const sec = el("section", { class: "view cal" });
+    for (const b of banners()) sec.append(b);
+    if (S.eventsError || S.plansError) sec.append(banner(RULES_MSG));
+    const sel = calSelected();
+    const ym = S.calMonth || sel.slice(0, 7);
+    sec.append(el("h2", { class: "view-title cond", text: "Naptár" }));
+    sec.append(el("div", { class: "cal-actions" },
+      el("button", { type: "button", class: "btn small", disabled: !canEdit(), onclick: () => openSheet({ type: "ev", id: null, day: sel >= calToday() ? sel : calToday() }) }, "+ Esemény"),
+      el("button", { type: "button", class: "btn small", disabled: !canEdit(), onclick: () => openSheet({ type: "plan", day: sel >= todayKey() ? sel : todayKey() }) }, "Buli bejelentése"),
+      el("button", { type: "button", class: "btn secondary small", disabled: !canEdit(), onclick: () => openSheet({ type: "gImport" }) }, "Google Naptár")));
+    const seg = el("div", { class: "seg cal-mode", role: "radiogroup", "aria-label": "Nézet" });
+    const opt = (val, text) => el("button", { type: "button", class: "seg-btn", role: "radio", "aria-checked": S.calView === val ? "true" : "false",
+      onclick: () => { S.calView = val; renderAll(); } }, text);
+    seg.append(opt("month", "Hónap"), opt("week", "Hét"));
+    sec.append(seg);
+    if (S.calView === "week") sec.append(calWeek(sel));
+    else {
+      sec.append(el("div", { class: "month-nav cal-nav" },
+        el("button", { type: "button", class: "icon-btn sm", "aria-label": "Előző hónap", onclick: () => { S.calMonth = shiftMonth(ym, -1); renderAll(); } }, iconSpan(ICON_BACK)),
+        el("span", { class: "month-lbl", "aria-live": "polite", text: monthLabel(ym) }),
+        el("button", { type: "button", class: "icon-btn sm", "aria-label": "Következő hónap", onclick: () => { S.calMonth = shiftMonth(ym, 1); renderAll(); } }, iconSpan(ICON_NEXT))));
+      sec.append(calMonthGrid(ym, sel));
+      if (ym !== calToday().slice(0, 7) || sel !== calToday()) {
+        sec.append(el("button", { type: "button", class: "link-btn cal-today-btn", onclick: () => calSelect(calToday()) }, "Vissza a mai naphoz"));
+      }
+      sec.append(calAgenda(sel));
+    }
+    sec.append(calUpcoming());
+    sec.append(el("p", { class: "cal-legend", "aria-hidden": "true" },
+      el("span", {}, el("i", { class: "dot d-ev" }), "Esemény"),
+      el("span", {}, el("i", { class: "dot d-party" }), "Buli, amire jössz"),
+      el("span", {}, el("i", { class: "dot d-plan" }), "Bejelentett buli vagy meghívó"),
+      el("span", {}, el("i", { class: "dot d-drink" }), "Napi naplód")));
+    sec.append(el("p", { class: "muted small", text: "A naptárad csak te látod. A kocsmádban bejelentett bulikat és azt, hogy ki jön, a kocsma tagjai látják. Bulit bármennyire előre bejelenthetsz." }));
+    markPlansSeen();
+    return sec;
+  }
+  function calDots(m) {
+    const box = el("span", { class: "cal-dots", "aria-hidden": "true" });
+    if (m) for (const f of ["ev", "party", "plan", "drink"]) if (m[f]) box.append(el("i", { class: "dot d-" + f }));
+    return box;
+  }
+  function calMarkText(m) {
+    if (!m) return "";
+    const t = [];
+    if (m.ev) t.push("esemény");
+    if (m.party) t.push("buli, amire jössz");
+    if (m.plan) t.push("bejelentett buli");
+    if (m.drink) t.push("napi napló");
+    return t.length ? ": " + t.join(", ") : "";
+  }
+  function calMonthGrid(ym, sel) {
+    const p = ym.split("-").map(Number);
+    const first = new Date(p[0], p[1] - 1, 1, 12);
+    const lead = (first.getDay() + 6) % 7;
+    const n = new Date(p[0], p[1], 0).getDate();
+    const fromKey = ym + "-01", toKey = ym + "-" + String(n).padStart(2, "0");
+    const marks = calMarks(fromKey, toKey);
+    const today = calToday();
+    const grid = el("div", { class: "cal-grid" });
+    for (const w of WD_SHORT) grid.append(el("span", { class: "cal-wd", "aria-hidden": "true", text: w }));
+    for (let i = 0; i < lead; i++) grid.append(el("span", { class: "cal-pad", "aria-hidden": "true" }));
+    for (let d = 1; d <= n; d++) {
+      const key = ym + "-" + String(d).padStart(2, "0");
+      const wd = (lead + d - 1) % 7;
+      const cls = "cal-day" + (key === today ? " c-today" : "") + (key === sel ? " c-sel" : "") + (key < today ? " c-past" : "") + (wd >= 5 ? " c-we" : "");
+      grid.append(el("button", { type: "button", class: cls, "data-day": key, "aria-pressed": key === sel ? "true" : "false",
+        "aria-label": dayName(key) + (key === today ? " (ma)" : "") + calMarkText(marks[key]), onclick: () => calSelect(key) },
+        el("span", { class: "cal-num", "aria-hidden": "true", text: String(d) }), calDots(marks[key])));
+    }
+    return grid;
+  }
+  function calItemBtn(it, showDay) {
+    let sub = "";
+    let cls = "cal-item " + (it.kind === "inv" ? "plan" : it.kind);
+    const at = (pl) => (pl ? " · " + pl : "");
+    if (it.kind === "ev") {
+      const e = it.e;
+      sub = (e.from !== e.to ? whenText(e.from, e.to) + (e.time ? " · " + e.time : "") : (e.time || "Egész nap")) + at(e.place) + (e.src === "google" ? " · Google Naptár" : "");
+      if (showDay && e.from === e.to) sub = whenText(e.from, null, e.time) + at(e.place) + (e.src === "google" ? " · Google Naptár" : "");
+    } else if (it.kind === "rsvp") {
+      const e = it.e;
+      const kp = e.kid ? planFor(e.party) : null;
+      sub = "Jössz · " + (e.from !== e.to || showDay ? whenPlan(e.from, e.to, e.time) : tLabel(e.time)) + at(e.place) + (kp ? " · " + kName(kp.kid) + ", " + goingList(kp.kid, kp.p).length + " jön" : "");
+    } else if (it.kind === "inv") {
+      const v = it.v;
+      sub = "Meghívó · " + userName(v.by) + " hív · " + (v.from !== v.to || showDay ? whenPlan(v.from, v.to, v.time) : tLabel(v.time)) + at(v.place);
+    } else {
+      const p = it.p;
+      sub = "Bejelentve · " + kName(it.kid) + " · " + (p.from !== p.to || showDay ? whenPlan(p.from, p.to, p.time) : tLabel(p.time)) + at(p.place) + " · " + goingList(it.kid, p).length + " jön";
+    }
+    const open = it.kind === "ev" ? () => openSheet({ type: "evInfo", id: it.id })
+      : () => openSheet({ type: "planInfo", code: it.kind === "rsvp" ? it.e.party : it.kind === "inv" ? it.code : it.p.code });
+    return el("button", { type: "button", class: cls, onclick: open },
+      el("span", { class: "ci-bar", "aria-hidden": "true" }),
+      el("span", { class: "ci-main" },
+        el("span", { class: "ci-title", text: it.title }),
+        el("span", { class: "ci-sub", text: sub })),
+      iconSpan(ICON_NEXT, "dr-chev"));
+  }
+  function calDayLine(key) {
+    const d = getDay(key);
+    if (!d) return null;
+    const alc = CATS.filter(c => c.id !== "water").reduce((s, c) => s + dayCount(d, c.id), 0);
+    const wat = dayCount(d, "water");
+    if (!alc && !wat && !d.party) return null;
+    const parts = [];
+    if (alc) parts.push(alc + " alkoholos ital");
+    if (wat) parts.push(wat + " víz/üdítő");
+    if (d.party) parts.push(partyName(d.party));
+    return el("button", { type: "button", class: "cal-item daylog", onclick: () => openSheet({ type: "day", day: key }) },
+      el("span", { class: "ci-bar", "aria-hidden": "true" }),
+      el("span", { class: "ci-main" },
+        el("span", { class: "ci-title", text: "Napi napló" }),
+        el("span", { class: "ci-sub", text: parts.join(" · ") || "Üres nap" })),
+      iconSpan(ICON_NEXT, "dr-chev"));
+  }
+  function calAgenda(sel) {
+    const sec = el("section", { class: "cal-agenda", "aria-live": "polite" });
+    const today = calToday();
+    sec.append(el("h3", { class: "feed-title cond", text: (sel === today ? "Ma, " : "") + dayName(sel, sel.slice(0, 4) !== today.slice(0, 4)) }));
+    const items = calItems(sel);
+    const list = el("div", { class: "cal-list" });
+    for (const it of items) list.append(calItemBtn(it, false));
+    const dl = calDayLine(sel);
+    if (dl) list.append(dl);
+    if (!list.childNodes.length) list.append(el("p", { class: "muted cal-empty", text: "Erre a napra nincs semmi." }));
+    sec.append(list);
+    if (canEdit()) {
+      const row = el("div", { class: "btn-row cal-day-actions" },
+        el("button", { type: "button", class: "btn secondary small", onclick: () => openSheet({ type: "ev", id: null, day: sel }) }, "+ Esemény erre a napra"));
+      if (sel >= todayKey()) row.append(el("button", { type: "button", class: "btn secondary small", onclick: () => openSheet({ type: "plan", day: sel }) }, "Buli erre a napra"));
+      sec.append(row);
+    }
+    return sec;
+  }
+  function calWeek(sel) {
+    const start = weekStart(sel);
+    const end = shiftDay(start, 6);
+    const sec = el("section", { class: "cal-week" });
+    const md = (k) => { try { return keyDate(k).toLocaleDateString("hu-HU", { month: "long", day: "numeric" }); } catch (e) { return k; } };
+    const label = md(start) + " – " + md(end);
+    sec.append(el("div", { class: "month-nav cal-nav" },
+      el("button", { type: "button", class: "icon-btn sm", "aria-label": "Előző hét", onclick: () => calSelect(shiftDay(sel, -7)) }, iconSpan(ICON_BACK)),
+      el("span", { class: "month-lbl", "aria-live": "polite", text: label }),
+      el("button", { type: "button", class: "icon-btn sm", "aria-label": "Következő hét", onclick: () => calSelect(shiftDay(sel, 7)) }, iconSpan(ICON_NEXT))));
+    const today = calToday();
+    for (let i = 0; i < 7; i++) {
+      const key = shiftDay(start, i);
+      const row = el("div", { class: "cal-wrow" + (key === today ? " c-today" : "") + (key === sel ? " c-sel" : "") });
+      row.append(el("button", { type: "button", class: "cal-wday", "aria-pressed": key === sel ? "true" : "false", onclick: () => { S.calSel = key; S.calMonth = key.slice(0, 7); renderAll(); } },
+        el("span", { class: "dr-day cond", text: String(Number(key.slice(8))) }),
+        el("span", { class: "dr-wd", text: weekday(key) + (key === today ? " · ma" : "") })));
+      const list = el("div", { class: "cal-list" });
+      for (const it of calItems(key)) list.append(calItemBtn(it, false));
+      const dl = calDayLine(key);
+      if (dl) list.append(dl);
+      if (!list.childNodes.length) list.append(el("p", { class: "muted cal-empty", text: "–" }));
+      row.append(list);
+      sec.append(row);
+    }
+    return sec;
+  }
+  // Közelgő: események a következő 60 napból, bejelentett bulik bármennyire előre (legfeljebb 10 sor).
+  function calUpcoming() {
+    const sec = el("section", { class: "cal-up" });
+    sec.append(el("h3", { class: "feed-title cond", text: "Közelgő" }));
+    // Az események a következő 60 napból, a bulik (amire jössz, bejelentések, meghívók) időbeli korlát nélkül.
+    const t = calToday();
+    const lim = shiftDay(t, 60);
+    const items = [];
+    const mine = new Set();
+    const pt = (from, time) => (from >= t ? planTime(time) : null);
+    for (const [id, e] of S.events) {
+      if (e.to < t || (e.src !== "plan" && e.from > lim)) continue;
+      items.push({ kind: e.src === "plan" ? "rsvp" : "ev", id, e, title: e.title, time: e.src === "plan" ? pt(e.from, e.time) : e.time, from: e.from < t ? t : e.from });
+      if (e.party) mine.add(e.party);
+    }
+    for (const { kid, p } of allPlans()) {
+      if (p.to < t || mine.has(p.code)) continue;
+      items.push({ kind: "plan", kid, p, title: p.name, time: pt(p.from, p.time), from: p.from < t ? t : p.from });
+      mine.add(p.code);
+    }
+    for (const [code, v] of openPInvites()) {
+      if (mine.has(code)) continue;
+      items.push({ kind: "inv", code, v, title: v.name, time: pt(v.from, v.time), from: v.from < t ? t : v.from });
+    }
+    items.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : (a.time || "") < (b.time || "") ? -1 : 1));
+    if (!items.length) {
+      sec.append(el("p", { class: "muted", text: S.eventsLoaded ? "A következő két hónapban nincs esemény, és nincs előtted bejelentett buli. Vegyél fel egy eseményt, jelents be egy bulit, vagy importáld a Google Naptáradat." : "Betöltés…" }));
+      return sec;
+    }
+    const list = el("div", { class: "cal-list" });
+    for (const it of items.slice(0, 10)) list.append(calItemBtn(it, true));
+    sec.append(list);
+    return sec;
+  }
+
+  /* ---------- naptár: lapok ---------- */
+  function evErr(e) {
+    if (errCode(e) === "permission-denied") { S.eventsError = true; renderAll(); toast(RULES_MSG); }
+    else toast("Nem sikerült menteni. Nézd meg a netet.");
+  }
+  // Új vagy meglévő saját esemény (a Google-ból importáltat is lehet szerkeszteni: a saját példányod változik).
+  function evBody(s) {
+    const e = s.id ? S.events.get(s.id) : null;
+    const wrap = el("div", { class: "stack form-fit" });
+    const msg = el("p", { class: "msg", role: "status" });
+    const say = (t) => { msg.textContent = t; msg.classList.add("err"); };
+    if (s.id && !e) { wrap.append(el("p", { class: "muted", text: "Ez az esemény már nincs meg." })); return wrap; }
+    const title = el("input", { id: "evTitle", class: "field", type: "text", maxlength: EV_TITLE_MAX, autocomplete: "off", placeholder: "pl. Szülinap Annánál" });
+    title.value = e ? e.title : "";
+    const from = el("input", { id: "evFrom", class: "field", type: "date" });
+    from.value = e ? e.from : (s.day || calToday());
+    const to = el("input", { id: "evTo", class: "field", type: "date" });
+    to.value = e && e.to !== e.from ? e.to : "";
+    const time = el("input", { id: "evTime", class: "field", type: "time" });
+    time.value = e && e.time ? e.time : "";
+    const note = el("textarea", { id: "evNote", class: "field area", maxlength: EV_NOTE_MAX, rows: 3, placeholder: "pl. mit vigyél…" });
+    note.value = e ? e.note : "";
+    const place = el("input", { id: "evPlace", class: "field", type: "text", maxlength: PLACE_MAX, autocomplete: "off", placeholder: "pl. Anna lakása, Budapest" });
+    place.value = e ? e.place : "";
+    wrap.append(
+      el("label", { class: "lbl", for: "evTitle", text: "Megnevezés" }), title,
+      el("div", { class: "two" },
+        el("div", {}, el("label", { class: "lbl", for: "evFrom", text: "Nap" }), from),
+        el("div", {}, el("label", { class: "lbl", for: "evTime", text: "Időpont" }), time)),
+      el("label", { class: "lbl", for: "evTo", text: "Utolsó nap (ha több napos)" }), to,
+      el("label", { class: "lbl", for: "evPlace", text: "Helyszín" }), place,
+      el("label", { class: "lbl", for: "evNote", text: "Megjegyzés" }), note,
+      el("p", { class: "hint", text: "Csak a megnevezés és a nap kötelező." }));
+    const btn = el("button", { type: "button", class: "btn wide" }, e ? "Mentés" : "Hozzáadás");
+    btn.addEventListener("click", () => {
+      const t = cleanLine(title.value, EV_TITLE_MAX);
+      const f = from.value;
+      const l = to.value || f;
+      const tm = time.value || null;
+      if (!t) { say("Adj meg egy megnevezést."); title.focus(); return; }
+      if (!DAY_RE.test(f)) { say("Add meg a napot."); return; }
+      if (!DAY_RE.test(l) || l < f) { say("Az utolsó nap nem lehet korábban, mint az első."); return; }
+      if (daySpan(f, l) > EV_SPAN_MAX) { say("Egy esemény legfeljebb " + EV_SPAN_MAX + " napos lehet."); return; }
+      if (tm && !TIME_RE.test(tm)) { say("Az időpont formája: óó:pp."); return; }
+      if (!canEdit() || typeof S.backend.saveEvent !== "function") { say("Most nem lehet menteni."); return; }
+      const now = Date.now();
+      const data = { title: t, from: f, to: l, time: tm, note: cleanText(note.value, EV_NOTE_MAX), place: cleanLine(place.value, PLACE_MAX), src: e ? e.src : "app", party: null, kid: null,
+        createdAt: e && e.createdAt ? e.createdAt : now, updatedAt: now };
+      let r;
+      try { r = S.backend.saveEvent(s.id || null, data); } catch (err) { evErr(err); return; }
+      Promise.resolve(r && r.done).catch(evErr);
+      S.events.set(r.id, sanitizeEvent(data));
+      S.calSel = f;
+      S.calMonth = f.slice(0, 7);
+      closeSheet();
+      renderAll();
+      toast(e ? "Elmentve." : "Bekerült a naptáradba: " + t);
+    });
+    title.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); btn.click(); } });
+    wrap.append(btn, msg);
+    if (e) wrap.append(el("button", { type: "button", class: "btn danger wide", onclick: () => deleteEventAsk(s.id) }, "Törlés"));
+    return wrap;
+  }
+  function deleteEventAsk(id) {
+    const e = S.events.get(id);
+    if (!e) return;
+    confirmSheet("Törlöd ezt az eseményt a naptáradból: „" + e.title + "”?" + (e.src === "google" ? " (A Google Naptáradban megmarad.)" : ""), "Törlöm", () => {
+      S.events.delete(id);
+      renderAll();
+      Promise.resolve().then(() => S.backend.deleteEvent(id)).catch(evErr);
+      toast("Az esemény törölve.");
+    });
+  }
+  function evInfoBody(s) {
+    const e = S.events.get(s.id);
+    const wrap = el("div", { class: "stack ev-info" });
+    if (!e) { wrap.append(el("p", { class: "muted", text: "Ez az esemény már nincs meg." })); return wrap; }
+    wrap.append(el("p", { class: "ev-when", text: e.src === "plan" ? whenPlan(e.from, e.to, e.time) : whenText(e.from, e.to, e.time) }));
+    if (e.place) wrap.append(placeLine(e.place));
+    if (e.note) wrap.append(el("p", { class: "gi-desc", text: e.note }));
+    wrap.append(el("p", { class: "muted small", text: e.src === "google" ? "A Google Naptáradból importálva. Ha ott módosítod, importáld újra, és ez is frissül." : "Saját esemény: csak te látod." }));
+    if (canEdit()) {
+      wrap.append(el("div", { class: "btn-row" },
+        el("button", { type: "button", class: "btn secondary", onclick: () => openSheet({ type: "ev", id: s.id, back: { type: "evInfo", id: s.id } }) }, "Szerkesztés"),
+        el("button", { type: "button", class: "btn danger", onclick: () => deleteEventAsk(s.id) }, "Törlés")));
+    }
+    return wrap;
+  }
+
+  // Buli bejelentése (vagy a bejelentő módosítja). s.code: módosítás; s.day: az első nap javaslata; s.kid: a kocsma javaslata.
+  function planBody(s) {
+    const editing = !!s.code;
+    const wrap = el("div", { class: "stack form-fit" });
+    const msg = el("p", { class: "msg", role: "status" });
+    const say = (t) => { msg.textContent = t; msg.classList.add("err"); };
+    const cur = editing ? s.info : null;
+    const name = el("input", { id: "planName", class: "field", type: "text", maxlength: PARTY_NAME_MAX, autocomplete: "off", placeholder: "pl. Szilveszter 2026" });
+    name.value = cur ? cur.name : "";
+    const t0 = todayKey();
+    // Előre bármennyire be lehet jelenteni (a 9999 csak a dátummező évszámát tartja négyjegyűnek).
+    const from = el("input", { id: "planFrom", class: "field", type: "date", min: t0, max: "9999-12-31" });
+    from.value = cur ? cur.from : (s.day && DAY_RE.test(s.day) && s.day >= t0 ? s.day : t0);
+    const to = el("input", { id: "planTo", class: "field", type: "date", min: t0, max: "9999-12-31" });
+    to.value = cur && cur.to !== cur.from ? cur.to : "";
+    const time = el("input", { id: "planTime", class: "field", type: "time" });
+    time.value = cur ? planTime(cur.time) : PLAN_TIME_DEFAULT;
+    const place = el("input", { id: "planPlace", class: "field", type: "text", maxlength: PLACE_MAX, autocomplete: "off", placeholder: "pl. Sárga Rózsa, Budapest" });
+    place.value = cur ? cur.place || "" : "";
+    wrap.append(
+      el("label", { class: "lbl", for: "planName", text: "A buli neve" }), name,
+      el("div", { class: "two" },
+        el("div", {}, el("label", { class: "lbl", for: "planFrom", text: "Első nap" }), from),
+        el("div", {}, el("label", { class: "lbl", for: "planTo", text: "Utolsó nap" }), to)),
+      el("div", { class: "two" },
+        el("div", {}, el("label", { class: "lbl", for: "planTime", text: "Kezdés" }), time),
+        el("div", {})),
+      el("p", { class: "hint", text: "Bármennyire előre bejelenthetsz. Az utolsó napot csak több napos bulinál add meg (egy buli legfeljebb " + PLAN_SPAN_MAX + " napos). Ha nem adsz meg kezdést, reggel 6:00; a 6 óra előtti időpont az első nap utáni éjszakát jelenti (péntek 01:00 = szombat hajnal)." }),
+      el("label", { class: "lbl", for: "planPlace", text: "Helyszín (nem kötelező)" }), place);
+    // Kocsma: a tagok látják, és egy koppintással jelezhetik, hogy jönnek. Enélkül meghívó linkkel lehet szólni.
+    let kid = editing ? (cur.kid || null) : (s.kid !== undefined ? s.kid : (S.kocsma || null));
+    if (kid && !S.kocsmak.has(kid) && !editing) kid = null;
+    if (editing) {
+      wrap.append(el("p", { class: "muted small", text: cur.kid ? "Kocsma: " + (kName(cur.kid) || "egy korábbi kocsmád") : "Meghívó linkkel" }));
+    } else {
+      const opts = [[null, "Egyik kocsmában sem (meghívó linkkel szólok)"], ...kocsmaList().map(([id, k]) => [id, k.name])];
+      const box = el("div", { class: "radio-list", role: "radiogroup", "aria-label": "Hol jelented be?" });
+      const draw = () => {
+        box.replaceChildren(...opts.map(([id, label]) => el("button", { type: "button", class: "radio-row", role: "radio", "aria-checked": kid === id ? "true" : "false",
+          onclick: () => { kid = id; draw(); } }, el("span", { class: "radio-dot", "aria-hidden": "true" }), el("span", { text: label }))));
+      };
+      draw();
+      wrap.append(el("span", { class: "lbl", text: "Hol jelented be?" }), box,
+        el("p", { class: "hint", text: "Kocsmában a tagok a Kocsma fülön és a naptárukban látják, és egy koppintással jelezhetik, hogy jönnek. Bárkit meghívhatsz linkkel is." }));
+    }
+    wrap.append(el("p", { class: "hint", text: "Aki jön, annak a kezdéskor a napja magától ehhez a bulihoz kerül, amikor megnyitja az appot (ha akkor még nincs másik buliban)." + (pushConfigured() ? " Aki bekapcsolta az emlékeztetőt, a kezdés előtt értesítést is kap." : "") }));
+    const btn = el("button", { type: "button", class: "btn wide" }, editing ? "Mentés" : "Bejelentés");
+    btn.addEventListener("click", async () => {
+      const f = from.value;
+      const l = to.value || f;
+      const nm = cleanPartyName(name.value) || defaultPartyName(DAY_RE.test(f) ? f : t0);
+      if (!DAY_RE.test(f)) { say("Add meg az első napot."); return; }
+      if (f < t0 && !(editing && f === cur.from)) { say("Az első nap nem lehet a múltban."); return; }
+      if (!DAY_RE.test(l) || l < f) { say("Az utolsó nap nem lehet korábban, mint az első."); return; }
+      if (daySpan(f, l) > PLAN_SPAN_MAX) { say("Egy buli legfeljebb " + PLAN_SPAN_MAX + " napos lehet."); return; }
+      // üresen hagyva reggel 6 (a bulinap kezdete)
+      const tm = String(time.value || "").trim().slice(0, 5) || PLAN_TIME_DEFAULT;
+      if (!TIME_RE.test(tm)) { say("A kezdés formája: óó:pp (pl. 20:00)."); return; }
+      const pl = cleanLine(place.value, PLACE_MAX);
+      if (!canEdit() || typeof S.backend.announceParty !== "function") { say("Most nem lehet menteni."); return; }
+      btn.disabled = true;
+      msg.textContent = "Mentés…";
+      msg.classList.remove("err");
+      try {
+        if (editing) {
+          await S.backend.updatePlan({ code: s.code, name: nm, from: f, to: l, time: tm, kid: cur.kid || null, place: pl });
+          partyNames.set(s.code, nm);
+          toast("A bejelentés módosítva.");
+          if (S.sheet === s) openSheet({ type: "planInfo", code: s.code });
+        } else {
+          const code = newPartyCode();
+          partyNames.set(code, nm);
+          await S.backend.announceParty({ code, name: nm, from: f, to: l, time: tm, kid: kid && S.kocsmak.has(kid) ? kid : null, place: pl, createdAt: dayNoon(f) });
+          S.calSel = f;
+          S.calMonth = f.slice(0, 7);
+          toast(kid ? "Bejelentve a(z) „" + kName(kid) + "” kocsmában." : "Bejelentve. Hívd meg a barátaidat, vagy küldd el a meghívó linket.");
+          // (ha közben bezárta a lapot, nem nyitunk rá újat)
+          if (S.sheet === s) openSheet({ type: "planInfo", code });
+          scheduleAutoStart();
+        }
+        renderAll();
+      } catch (e) {
+        console.error(e);
+        btn.disabled = false;
+        say(errCode(e) === "permission-denied" ? RULES_MSG : "Nem sikerült menteni. Nézd meg a netet.");
+      }
+    });
+    wrap.append(btn, msg);
+    return wrap;
+  }
+  // Egy bejelentett buli adatai: a kocsmában lévő bejelentésből, ha van, különben a buli dokumentumából (a szerverről).
+  async function planInfoData(code) {
+    const kp = planFor(code);
+    const ev = rsvpEvent(code);
+    const inv = S.pinvites.get(code) || null;
+    let meta = null, metaOk = false;
+    try { meta = await S.backend.getPartyMeta(code); metaOk = true; } catch (e) {}
+    const pl = planOfMeta(meta);
+    const name = (kp && kp.p.name) || (meta && typeof meta.name === "string" && cleanPartyName(meta.name)) || (ev && ev.title) || (inv && inv.name) || partyName(code);
+    if (kp) return { code, name, from: kp.p.from, to: kp.p.to, time: kp.p.time, by: kp.p.by, kid: kp.kid, going: kp.p.going, place: kp.p.place || "", exists: true, ev, inv };
+    if (pl) return { code, name, from: pl.from, to: pl.to, time: pl.time, by: pl.by, kid: pl.kid, going: null, place: pl.place || "", exists: true, ev, inv };
+    if (!metaOk && inv) return { code, name, from: inv.from, to: inv.to, time: inv.time, by: "", kid: null, going: null, place: inv.place, exists: true, ev, inv, offline: true };
+    return { code, name, from: ev ? ev.from : null, to: ev ? ev.to : null, time: planTime(ev && ev.time), by: "", kid: ev ? ev.kid : null, going: null, place: ev ? ev.place : "", exists: false, unknown: !metaOk, ev, inv };
+  }
+  // Időpont a naptárfájlok és a Google Naptár formájában (UTC): 20261212T190000Z
+  function utcStamp(dt) { return dt.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, ""); }
+  // „Hozzáadás a Google Naptárhoz”: a Google Naptár kitöltött esemény-oldala, a kezdéstől az utolsó bulinap végéig
+  // (másnap reggel 6). Engedély nem kell hozzá: a Google-ben a felhasználó maga menti el.
+  function gcalLink(d) {
+    const u = new URL("https://calendar.google.com/calendar/render");
+    u.searchParams.set("action", "TEMPLATE");
+    u.searchParams.set("text", d.name);
+    u.searchParams.set("dates", utcStamp(planStart(d.from, d.time)) + "/" + utcStamp(planEnd(d.to)));
+    u.searchParams.set("details", "Másnapló: " + inviteUrl(d.code));
+    if (d.place) u.searchParams.set("location", d.place);
+    return u.toString();
+  }
+  // Naptárfájl (.ics, RFC 5545) az Apple Naptárhoz és a többi naptárhoz: a telefon menti le, a naptár nyitja meg.
+  // Nem megy át szerveren: a fájl tartalma a link maga.
+  function icsText(d) {
+    const esc = (v) => String(v).replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+    const url = inviteUrl(d.code);
+    const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Masnaplo//Masnaplo//HU", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "BEGIN:VEVENT",
+      "UID:" + d.code + "@masnaplo", "DTSTAMP:" + utcStamp(new Date()),
+      "DTSTART:" + utcStamp(planStart(d.from, d.time)), "DTEND:" + utcStamp(planEnd(d.to)), "SUMMARY:" + esc(d.name)];
+    if (d.place) lines.push("LOCATION:" + esc(d.place));
+    lines.push("DESCRIPTION:" + esc("Másnapló: " + url), "URL:" + url, "END:VEVENT", "END:VCALENDAR");
+    return lines.map(icsFold).join("\r\n") + "\r\n";
+  }
+  // A 75 bájtnál hosszabb sorok tördelése (a folytatósor szóközzel kezdődik; ékezetes betűt nem vág ketté).
+  function icsFold(line) {
+    const enc = new TextEncoder();
+    let out = "", n = 0;
+    for (const ch of line) {
+      const b = enc.encode(ch).length;
+      if (n + b > 75) { out += "\r\n "; n = 1; }
+      out += ch;
+      n += b;
+    }
+    return out;
+  }
+  function icsLink(d, cls, label) {
+    const file = (cleanPartyName(d.name).replace(/[^\p{L}\p{N} _-]+/gu, "").replace(/\s+/g, " ").trim().slice(0, 40) || "buli") + ".ics";
+    return el("a", { class: cls, href: "data:text/calendar;charset=utf-8," + encodeURIComponent(icsText(d)), download: file }, label);
+  }
+  // „Megnyitás a térképen”: a Google Térkép keresője a helyszín szövegével (telefonon a Térkép appban nyílik meg).
+  function mapsLink(place) { return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(place); }
+  function placeLine(place) {
+    return el("p", { class: "ev-place" }, "Helyszín: " + place + " ",
+      el("a", { class: "map-link", href: mapsLink(place), target: "_blank", rel: "noopener" }, "Megnyitás a térképen"));
+  }
+  function planInfoBody(s) {
+    const box = el("div", { class: "stack plan-info" }, el("p", { class: "muted", text: "Betöltés…" }));
+    planInfoData(s.code).then((d) => {
+      if (!S.sheet || S.sheet !== s) return;
+      $("#sheetTitle").textContent = d.name;
+      box.replaceChildren(...planInfoParts(d, s));
+    });
+    return box;
+  }
+  function planInfoParts(d, s) {
+    const out = [];
+    const t = todayKey();
+    const going = !!d.ev;
+    if (!d.exists) {
+      out.push(el("p", { class: "note", text: d.unknown ? "Most nem érem el a szervert. Nézd meg a netet, és próbáld újra." : "Ezt a bulit lemondták, vagy már nincs meg." }));
+      if (d.ev) out.push(el("button", { type: "button", class: "btn secondary wide", onclick: () => {
+        S.events.delete("p_" + d.code); renderAll(); closeSheet();
+        Promise.resolve().then(() => S.backend.deleteEvent("p_" + d.code)).catch(evErr);
+      } }, "Eltávolítás a naptáramból"));
+      if (d.inv && !d.unknown) out.push(el("button", { type: "button", class: "btn secondary wide", onclick: () => declinePInvite(d.code, true) }, "A meghívó eltávolítása"));
+      return out;
+    }
+    out.push(el("p", { class: "eyebrow", text: d.inv && !going ? "Meghívó egy buliba" : "Bejelentett buli" }));
+    out.push(el("p", { class: "ev-when", text: whenPlan(d.from, d.to, d.time) }));
+    if (d.place) out.push(placeLine(d.place));
+    const facts = el("dl", { class: "gi-meta" });
+    if (!d.offline) facts.append(el("dt", { text: "Bejelentve" }), el("dd", { text: d.kid ? (kName(d.kid) ? "a(z) „" + kName(d.kid) + "” kocsmában" : "egy kocsmában") : "meghívó linkkel" }));
+    if (d.by) facts.append(el("dt", { text: "Bejelentette" }), el("dd", { text: d.by === S.myId ? "te" : userName(d.by) }));
+    if (d.inv && d.inv.by !== d.by) facts.append(el("dt", { text: "Meghívott" }), el("dd", { text: userName(d.inv.by) }));
+    if (d.going) {
+      const names = goingList(d.kid, { going: d.going }).map(u => (u === S.myId ? "te" : userName(u)));
+      facts.append(el("dt", { text: "Jönnek" }), el("dd", { text: names.length ? names.length + " fő: " + names.join(", ") : "még senki" }));
+    }
+    out.push(facts);
+    out.push(el("p", { class: "vote-result" + (going ? "" : " muted"), text: going ? "Ott leszel. A kezdéskor (" + tLabel(d.time) + ") a napod magától ehhez a bulihoz kerül." : (d.inv ? userName(d.inv.by) + " meghívott. Még nem válaszoltál." : "Még nem jelezted, hogy jössz.") }));
+    const ended = d.to < t;
+    if (going && pushConfigured() && planStart(d.from, d.time).getTime() > Date.now()) {
+      const mine = pushMine();
+      if (mine) out.push(el("p", { class: "muted small push-note", text: "Emlékeztetőt kapsz " + leadText(mine) + " a kezdés előtt (ezen a telefonon)." }));
+      else if (pushSupport() === "ok" && S.push.loaded && canEdit()) {
+        out.push(el("button", { type: "button", class: "btn secondary wide push-on", disabled: S.push.busy, onclick: () => enablePush(PUSH_LEAD_DEFAULT, s) }, "Emlékeztető 1 órával a kezdés előtt"));
+      }
+    }
+    if (canEdit() && !ended) {
+      out.push(el("button", { type: "button", class: going ? "btn secondary wide" : "btn wide", onclick: () => setGoing(d, !going, s) }, going ? "Mégsem jövök" : "Jövök"));
+      if (d.inv && !going) out.push(el("button", { type: "button", class: "btn secondary wide", onclick: () => declinePInvite(d.code, true) }, "Nem megyek"));
+      if (d.from <= t && t <= d.to && todayParty() !== d.code) {
+        out.push(el("button", { type: "button", class: "btn wide", onclick: () => joinPlanToday(d) }, "Ma ott vagyok: csatlakozom most"));
+      }
+    }
+    if (myPartyDays(d.code).length) out.push(el("button", { type: "button", class: "btn secondary wide", onclick: () => { closeSheet(); openParty(d.code); } }, "A buli megnyitása"));
+    if (!ended) {
+      if (canEdit() && S.friends.size) out.push(el("button", { type: "button", class: "btn secondary wide", onclick: () => openSheet({ type: "pInvite", code: d.code, info: d, back: { type: "planInfo", code: d.code } }) }, "Barát meghívása"));
+      out.push(el("button", { type: "button", class: "btn secondary wide", onclick: () => invitePlan(d) }, "Meghívás linkkel"));
+      out.push(el("div", { class: "btn-row cal-adds" },
+        el("a", { class: "btn secondary gcal-link", href: gcalLink(d), target: "_blank", rel: "noopener" }, "Google Naptárba"),
+        icsLink(d, "btn secondary ics-link", "Apple Naptárba (.ics)")));
+    }
+    if (d.by === S.myId && canEdit() && !ended) {
+      out.push(el("div", { class: "btn-row" },
+        el("button", { type: "button", class: "btn secondary", onclick: () => openSheet({ type: "plan", code: d.code, info: d, back: { type: "planInfo", code: d.code } }) }, "Módosítás"),
+        el("button", { type: "button", class: "btn danger", onclick: () => cancelPlanAsk(d) }, "Lemondás")));
+    } else if (d.kid && S.kocsmak.has(d.kid) && S.kocsmak.get(d.kid).owner === S.myId && canEdit()) {
+      out.push(el("button", { type: "button", class: "link-btn", onclick: () => confirmSheet("Törlöd ezt a bejelentést a kocsmából (alapítóként)? A bulit ez nem törli, és akik jönnek, azoknak a naptárában megmarad.", "Törlöm",
+        () => { Promise.resolve().then(() => S.backend.deleteKPlan(d.kid, d.code)).then(() => toast("A bejelentés törölve.")).catch(evErr); }) }, "A bejelentés törlése a kocsmából (alapító)"));
+    }
+    out.push(el("p", { class: "muted small", text: (d.kid ? "A bejelentést és azt, hogy ki jön, a kocsma tagjai látják." : "Akinek elküldöd a linket, az látja a buli nevét, időpontját és helyszínét, és jelezheti, hogy jön.") + " A Google Naptár gomb a Google oldalát nyitja meg kitöltve, ott te mented el; az Apple Naptár gomb naptárfájlt ment a telefonodra (más naptár is megnyitja)." }));
+    return out;
+  }
+  // Bulimeghívó elutasítása (vagy egyszerűen eltüntetése).
+  function declinePInvite(code, fromSheet) {
+    const v = S.pinvites.get(code);
+    S.pinvites.delete(code);
+    if (fromSheet) closeSheet();
+    renderAll();
+    Promise.resolve().then(() => S.backend.dismissPInvite(code)).catch(() => {});
+    if (v) toast("Elutasítva: „" + v.name + "”.");
+  }
+  // Barát meghívása egy bejelentett bulira (a barát a Kocsma fülön és a naptárában látja, egy koppintással jön).
+  function pInviteBody(s) {
+    const d = s.info;
+    const wrap = el("div", { class: "settings" });
+    wrap.append(el("p", { class: "muted", text: "„" + d.name + "”, " + whenPlan(d.from, d.to, d.time) + ". Kit hívsz meg? A barátod a Kocsma fülön és a naptárában látja a meghívót." }));
+    const friends = [...S.friends.keys()].sort(byName);
+    if (!friends.length) { wrap.append(el("p", { class: "muted", text: "Még nincs barátod. A Profil fülön jelölhetsz barátot." })); return wrap; }
+    const ul = el("ul", { class: "party-list" });
+    for (const fid of friends) {
+      const comes = d.going && d.going.has(fid);
+      const sent = S.pinvSent.has(d.code + "|" + fid);
+      const right = comes ? el("span", { class: "gc-tag on", text: "Jön" })
+        : sent ? el("span", { class: "gc-tag", text: "Elküldve" })
+        : el("button", { type: "button", class: "btn small", disabled: !canEdit(), onclick: async (ev) => {
+          ev.currentTarget.disabled = true;
+          try {
+            await S.backend.sendPInvite(fid, d.code, { name: d.name, from: d.from, to: d.to, time: planTime(d.time), place: d.place || "" });
+            S.pinvSent.add(d.code + "|" + fid);
+            toast("Meghívó elküldve " + userName(fid) + " számára.");
+          } catch (e) {
+            console.error(e);
+            toast(errCode(e) === "permission-denied" ? "Nem sikerült: lehet, hogy már kapott meghívót erre a bulira, vagy már nem vagytok barátok." : "Nem sikerült. Nézd meg a netet.");
+          }
+          if (S.sheet === s) openSheet(Object.assign({}, s));
+        } }, "Meghívom");
+      ul.append(el("li", { class: "party-item" },
+        el("span", { class: "party-open f-static" }, avatar(fid, userName(fid)), el("span", { class: "pi-name", text: userName(fid) })), right));
+    }
+    wrap.append(ul);
+    return wrap;
+  }
+  async function setGoing(d, on, s) {
+    if (!canEdit() || typeof S.backend.rsvp !== "function") return;
+    const now = Date.now();
+    const kid = d.kid && S.kocsmak.has(d.kid) ? d.kid : null;
+    const ev = { title: d.name, from: d.from, to: d.to, time: planTime(d.time), note: "", place: d.place || "", src: "plan", party: d.code, kid, createdAt: now, updatedAt: now };
+    try {
+      await S.backend.rsvp(d.code, kid, on, ev);
+      if (on) S.events.set("p_" + d.code, sanitizeEvent(ev)); else S.events.delete("p_" + d.code);
+      S.pinvites.delete(d.code);
+      const kp = kid ? S.kPlans.get(kid) : null;
+      const p = kp && kp.map.get(d.code);
+      if (p) { if (on) p.going.add(S.myId); else p.going.delete(S.myId); }
+      toast(on ? "Bekerült a naptáradba: „" + d.name + "”." : "Kivettem a naptáradból.");
+      if (on) scheduleAutoStart();
+      renderAll();
+      if (s && S.sheet === s) openSheet(Object.assign({}, s));
+    } catch (e) {
+      console.error(e);
+      toast(errCode(e) === "permission-denied" ? RULES_MSG : "Nem sikerült menteni. Nézd meg a netet.");
+    }
+  }
+  // Ma van a buli, és most csatlakozom (a mai napom ide kerül; ha még nem jeleztem, a „jövök” is).
+  async function joinPlanToday(d) {
+    const cur = todayParty();
+    const go = async () => {
+      if (!d.ev && typeof S.backend.rsvp === "function") {
+        const now = Date.now();
+        const kid = d.kid && S.kocsmak.has(d.kid) ? d.kid : null;
+        const ev = { title: d.name, from: d.from, to: d.to, time: planTime(d.time), note: "", place: d.place || "", src: "plan", party: d.code, kid, createdAt: now, updatedAt: now };
+        try { await S.backend.rsvp(d.code, kid, true, ev); S.events.set("p_" + d.code, sanitizeEvent(ev)); S.pinvites.delete(d.code); } catch (e) { console.error(e); }
+      }
+      const done = autoLoad(); done[todayKey()] = d.code; autoSave(done);
+      if (await assignDay(todayKey(), d.code)) {
+        closeSheet();
+        S.tab = "kocsma"; S.partyOpen = null; S.person = null;
+        renderAll();
+        window.scrollTo(0, 0);
+        toast("A mai napod a(z) „" + d.name + "” bulihoz került.");
+      }
+    };
+    if (cur && cur !== d.code) {
+      openSheet({ type: "confirm", title: "Bejelentett buli", safe: true, label: "Átteszem",
+        text: "A mai napod most a(z) „" + partyName(cur) + "” bulihoz tartozik. Átkerül ide: „" + d.name + "”.", action: go });
+    } else go();
+  }
+  function cancelPlanAsk(d) {
+    confirmSheet("Lemondod a(z) „" + d.name + "” bulit? A bejelentés eltűnik" + (d.kid ? " a kocsmából" : "") + " és a naptárakból (akik jönnek, a következő megnyitáskor látják, hogy elmaradt). A buli neve és a már hozzá rendelt napok megmaradnak.", "Lemondom", async () => {
+      try {
+        await S.backend.cancelPlan(d.code, d.kid && S.kocsmak.has(d.kid) ? d.kid : null);
+        S.events.delete("p_" + d.code);
+        renderAll();
+        toast("A buli lemondva.");
+      } catch (e) {
+        console.error(e);
+        toast(errCode(e) === "permission-denied" ? RULES_MSG : "Nem sikerült. Nézd meg a netet.");
+      }
+    });
+  }
+  async function invitePlan(d) {
+    const url = inviteUrl(d.code);
+    const text = "Buli: „" + d.name + "”, " + whenPlan(d.from, d.to, d.time) + (d.place ? ", " + d.place : "") + ". Jelezd az appban, ha jössz!";
+    if (navigator.share) {
+      try { await navigator.share({ title: "Másnapló", text, url }); return; }
+      catch (e) { if (e && e.name === "AbortError") return; }
+    }
+    try { await navigator.clipboard.writeText(text + " " + url); toast("Meghívó kimásolva, küldd el a barátaidnak."); }
+    catch (e) { toast("A meghívó link: " + url); }
+  }
+
+  /* ---------- Google Naptár importálása ----------
+     A Google Identity Services csak ennél a lapnál töltődik be. A hozzáférés (csak olvasás) a telefon memóriájában marad,
+     sehova nem mentjük; a kiválasztott események címét, napját és időpontját másoljuk át a saját naptáradba. */
+  function googleClientId() {
+    const v = window.MASNAPLO_GOOGLE_CLIENT_ID;
+    return typeof v === "string" && /^[A-Za-z0-9-]+\.apps\.googleusercontent\.com$/.test(v.trim()) ? v.trim() : "";
+  }
+  let gisLoading = null;
+  function loadGis() {
+    if (window.google && window.google.accounts && window.google.accounts.oauth2) return Promise.resolve();
+    if (!gisLoading) {
+      gisLoading = new Promise((resolve, reject) => {
+        const sc = document.createElement("script");
+        sc.src = GIS_SRC;
+        sc.async = true;
+        sc.onload = () => (window.google && window.google.accounts && window.google.accounts.oauth2 ? resolve() : reject(new Error("gis")));
+        sc.onerror = () => reject(new Error("gis"));
+        document.head.append(sc);
+      }).catch((e) => { gisLoading = null; throw e; });
+    }
+    return gisLoading;
+  }
+  function gToken() { return S.gcal && S.gcal.exp > Date.now() + 30000 ? S.gcal.token : null; }
+  async function gFetch(path, params) {
+    const u = new URL(GCAL_API + path);
+    for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+    const r = await fetch(u.toString(), { headers: { Authorization: "Bearer " + gToken() } });
+    if (r.status === 401 || r.status === 403) { S.gcal = null; const e = new Error("gauth"); e.code = "gauth"; throw e; }
+    if (!r.ok) { const e = new Error("gapi " + r.status); e.code = "gapi"; throw e; }
+    return r.json();
+  }
+  // Egy Google-esemény a saját naptárunk formájában (egész napos: a záró nap a Google-ben kizáró).
+  function gEventLocal(ev) {
+    const s = ev && ev.start ? ev.start : {}, en = ev && ev.end ? ev.end : {};
+    let from, to, time = null;
+    if (typeof s.date === "string" && DAY_RE.test(s.date)) {
+      from = s.date;
+      to = typeof en.date === "string" && DAY_RE.test(en.date) ? shiftDay(en.date, -1) : from;
+    } else if (typeof s.dateTime === "string") {
+      const sd = new Date(s.dateTime);
+      if (isNaN(sd.getTime())) return null;
+      from = keyOf(sd);
+      time = String(sd.getHours()).padStart(2, "0") + ":" + String(sd.getMinutes()).padStart(2, "0");
+      const ed = typeof en.dateTime === "string" ? new Date(en.dateTime) : sd;
+      to = isNaN(ed.getTime()) ? from : keyOf(new Date(Math.max(sd.getTime(), ed.getTime() - 1)));
+    } else return null;
+    if (!to || to < from) to = from;
+    if (daySpan(from, to) > EV_SPAN_MAX) to = shiftDay(from, EV_SPAN_MAX - 1);
+    return { title: cleanLine(typeof ev.summary === "string" ? ev.summary : "", EV_TITLE_MAX) || "(Nincs cím)", from, to, time };
+  }
+  async function gEventId(calId, evId) {
+    const data = new TextEncoder().encode(calId + "|" + evId);
+    const h = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+    return "g_" + Array.from(h.slice(0, 16), b => b.toString(16).padStart(2, "0")).join("");
+  }
+  function gImportBody() {
+    const wrap = el("div", { class: "stack gimport" });
+    const cid = googleClientId();
+    if (!cid) {
+      wrap.append(el("p", { class: "note", text: "A Google Naptár-import még nincs bekapcsolva ebben az appban: ehhez az üzemeltetőnek egyszer be kell állítania egy Google-bejelentkezési azonosítót (OAuth kliens)." }));
+      if (S.isOwner) wrap.append(el("p", { class: "muted small", text: "Tulajdonosként: a README „Google Naptár-import beállítása” része lépésről lépésre leírja. A kapott azonosítót a config.js MASNAPLO_GOOGLE_CLIENT_ID sorába kell írni." }));
+      wrap.append(el("p", { class: "muted small", text: "Addig az eseményeidet kézzel is felveheted a „+ Esemény” gombbal." }));
+      return wrap;
+    }
+    const msg = el("p", { class: "msg", role: "status" });
+    const say = (t, err) => { msg.textContent = t; msg.classList.toggle("err", !!err); };
+    const area = el("div", { class: "stack" });
+    wrap.append(
+      el("p", { text: "A Google Naptáradból kiválaszthatod, mely események kerüljenek a Másnapló naptáradba (az elmúlt " + GCAL_PAST + " napból és a következő fél évből)." }),
+      el("ul", { class: "soon-list" },
+        el("li", { text: "Az app csak olvasni kér, és csak most, amikor importálsz. A Google-hozzáférést nem mentjük el." }),
+        el("li", { text: "Csak a kiválasztott események címe, napja és időpontja kerül át; a leírás, a helyszín és a résztvevők nem." }),
+        el("li", { text: "Az importált eseményeket csak te látod. Ha újra importálod, a már átvettek frissülnek." })),
+      area, msg);
+    let tokenClient = null;
+    const connect = el("button", { type: "button", class: "btn wide", disabled: true }, "Csatlakozás a Google Naptárhoz");
+    const prep = () => {
+      say("A Google-belépés betöltése…");
+      loadGis().then(() => {
+        tokenClient = window.google.accounts.oauth2.initTokenClient({
+          client_id: cid, scope: GCAL_SCOPE, prompt: "",
+          callback: (resp) => {
+            if (!resp || resp.error || !resp.access_token) { say("A Google nem adott hozzáférést." + (resp && resp.error ? " (" + resp.error + ")" : ""), true); return; }
+            const okScope = typeof window.google.accounts.oauth2.hasGrantedAllScopes !== "function" || window.google.accounts.oauth2.hasGrantedAllScopes(resp, GCAL_SCOPE);
+            if (!okScope) { say("A naptár olvasásához hozzá kell járulnod. Próbáld újra, és pipáld be a naptár olvasását.", true); return; }
+            S.gcal = { token: resp.access_token, exp: Date.now() + (Number(resp.expires_in) || 3600) * 1000 };
+            gLoad(area, say);
+          },
+          error_callback: (err) => { say(err && err.type === "popup_closed" ? "Bezártad a Google ablakát." : "A Google-belépés nem sikerült. Ha a böngésző letiltotta a felugró ablakot, engedélyezd.", true); },
+        });
+        connect.disabled = false;
+        say("");
+      }).catch(() => say("Nem sikerült betölteni a Google-belépést. Nézd meg a netet, és nyisd meg újra ezt a lapot.", true));
+    };
+    connect.addEventListener("click", () => { if (tokenClient) { say("Várakozás a Google-re…"); tokenClient.requestAccessToken(); } });
+    if (gToken()) gLoad(area, say);
+    else { area.append(connect); prep(); }
+    wrap.append(el("p", { class: "muted small", text: "A Google-hozzáférést bármikor visszavonhatod a Google-fiókodban (myaccount.google.com → Biztonság → Harmadik féltől származó alkalmazások)." }));
+    return wrap;
+  }
+  async function gLoad(area, say) {
+    area.replaceChildren(el("p", { class: "muted", text: "A naptáraid betöltése…" }));
+    say("");
+    try {
+      const cals = await gFetch("users/me/calendarList", { minAccessRole: "reader", maxResults: "50" });
+      const list = (Array.isArray(cals.items) ? cals.items : []).filter(c => c && typeof c.id === "string" && c.selected !== false && !c.deleted);
+      const t = calToday();
+      const timeMin = keyDate(shiftDay(t, -GCAL_PAST)); timeMin.setHours(0, 0, 0, 0);
+      const timeMax = keyDate(shiftDay(t, GCAL_AHEAD)); timeMax.setHours(23, 59, 59, 0);
+      const rows = [];
+      for (const c of list.slice(0, 20)) {
+        const r = await gFetch("calendars/" + encodeURIComponent(c.id) + "/events", {
+          timeMin: timeMin.toISOString(), timeMax: timeMax.toISOString(), singleEvents: "true", orderBy: "startTime", maxResults: "250",
+        });
+        for (const ev of Array.isArray(r.items) ? r.items : []) {
+          if (!ev || typeof ev.id !== "string" || ev.status === "cancelled") continue;
+          const loc = gEventLocal(ev);
+          if (!loc) continue;
+          rows.push({ id: await gEventId(c.id, ev.id), cal: cleanLine(c.summaryOverride || c.summary || "", 60), ...loc });
+        }
+        if (rows.length >= 400) break;
+      }
+      rows.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : (a.time || "") < (b.time || "") ? -1 : 1));
+      gPick(area, rows.slice(0, 400), say, list.length > 1);
+    } catch (e) {
+      console.error(e);
+      if (e && e.code === "gauth") {
+        area.replaceChildren(el("button", { type: "button", class: "btn wide", onclick: () => openSheet({ type: "gImport" }) }, "Újracsatlakozás"));
+        say("Lejárt vagy visszavonták a Google-hozzáférést. Csatlakozz újra.", true);
+      } else {
+        area.replaceChildren();
+        say("Nem sikerült lekérni a Google Naptárat. Nézd meg a netet, és próbáld újra.", true);
+      }
+    }
+  }
+  function gPick(area, rows, say, multi) {
+    if (!rows.length) { area.replaceChildren(el("p", { class: "muted", text: "Ebben az időszakban nincs esemény a Google Naptáradban." })); return; }
+    const chosen = new Set();
+    const list = el("ul", { class: "g-list" });
+    const btn = el("button", { type: "button", class: "btn wide", disabled: true }, "Importálás");
+    const sync = () => {
+      btn.disabled = !chosen.size;
+      btn.textContent = chosen.size ? "Importálás (" + chosen.size + ")" : "Importálás";
+      all.textContent = chosen.size === rows.length ? "Egyiket sem" : "Mind kijelölése";
+    };
+    const boxes = [];
+    for (const r of rows) {
+      const cb = el("input", { type: "checkbox", id: "g-" + r.id });
+      boxes.push([cb, r]);
+      cb.addEventListener("change", () => { if (cb.checked) chosen.add(r.id); else chosen.delete(r.id); sync(); });
+      const had = S.events.has(r.id);
+      list.append(el("li", {}, el("label", { class: "check block g-row", for: "g-" + r.id }, cb,
+        el("span", { class: "g-text" },
+          el("span", { class: "g-title", text: r.title }),
+          el("span", { class: "g-sub", text: whenText(r.from, r.to, r.time) + (multi && r.cal ? " · " + r.cal : "") + (had ? " · már importálva" : "") })))));
+    }
+    const all = el("button", { type: "button", class: "link-btn" }, "Mind kijelölése");
+    all.addEventListener("click", () => {
+      const on = chosen.size !== rows.length;
+      for (const [cb, r] of boxes) { cb.checked = on; if (on) chosen.add(r.id); else chosen.delete(r.id); }
+      sync();
+    });
+    btn.addEventListener("click", async () => {
+      const now = Date.now();
+      const pick = rows.filter(r => chosen.has(r.id)).map(r => {
+        const old = S.events.get(r.id);
+        return { id: r.id, data: { title: r.title, from: r.from, to: r.to, time: r.time, note: old ? old.note : "", place: old ? old.place : "", src: "google", party: null, kid: null,
+          createdAt: old && old.createdAt ? old.createdAt : now, updatedAt: now } };
+      });
+      btn.disabled = true;
+      say("Importálás…");
+      try {
+        await S.backend.importEvents(pick);
+        for (const x of pick) S.events.set(x.id, sanitizeEvent(x.data));
+        closeSheet();
+        if (pick.length) { S.calSel = pick[0].data.from; S.calMonth = S.calSel.slice(0, 7); }
+        renderAll();
+        toast(pick.length + " esemény bekerült a naptáradba.");
+      } catch (e) {
+        console.error(e);
+        btn.disabled = false;
+        say(errCode(e) === "permission-denied" ? RULES_MSG : "Nem sikerült menteni. Nézd meg a netet.", true);
+      }
+    });
+    area.replaceChildren(el("p", { class: "muted small", text: rows.length + " esemény. Jelöld ki, amelyeket át szeretnél venni." }), all, list, btn,
+      el("button", { type: "button", class: "link-btn", onclick: () => {
+        const tok = S.gcal && S.gcal.token;
+        S.gcal = null;
+        try { if (tok && window.google && window.google.accounts.oauth2.revoke) window.google.accounts.oauth2.revoke(tok, () => {}); } catch (e) {}
+        closeSheet();
+        toast("A Google-hozzáférést visszavontam.");
+      } }, "Google-hozzáférés visszavonása"));
   }
 
   /* ---------- strigulák ---------- */
@@ -4053,6 +5787,30 @@
         title.textContent = "Felhasználási feltételek";
         body.append(termsContent());
         break;
+      case "ev":
+        title.textContent = sheet.id ? "Esemény szerkesztése" : "Új esemény";
+        body.append(evBody(sheet));
+        break;
+      case "evInfo":
+        title.textContent = (S.events.get(sheet.id) || {}).title || "Esemény";
+        body.append(evInfoBody(sheet));
+        break;
+      case "plan":
+        title.textContent = sheet.code ? "A bejelentés módosítása" : "Buli bejelentése";
+        body.append(planBody(sheet));
+        break;
+      case "planInfo":
+        title.textContent = partyName(sheet.code);
+        body.append(planInfoBody(sheet));
+        break;
+      case "gImport":
+        title.textContent = "Google Naptár";
+        body.append(gImportBody());
+        break;
+      case "pInvite":
+        title.textContent = "Barát meghívása";
+        body.append(pInviteBody(sheet));
+        break;
       case "kList":
         title.textContent = "Kocsmáim";
         body.append(kListBody());
@@ -4101,7 +5859,7 @@
         btn.addEventListener("click", () => doDelete(pw.value, msg, btn));
         pw.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); doDelete(pw.value, msg, btn); } });
         body.append(el("div", { class: "stack" },
-          el("p", { class: "confirm-text", text: "Ezzel végleg törlöd a fiókodat, a felhasználónevedet, a statisztikádat, a napi naplódat, az ivós játékaidat, a buli-összesítéseidet és a szavazataidat minden buliból, a chat-üzeneteidet, a barátságaidat és a barátkéréseidet. A kocsmáidból kilépsz: ahol alapító vagy, a kocsmát a legrégebbi tag kapja meg; ahol te vagy az utolsó tag, a kocsma törlődik. Ezt nem lehet visszavonni." }),
+          el("p", { class: "confirm-text", text: "Ezzel végleg törlöd a fiókodat, a felhasználónevedet, a statisztikádat, a napi naplódat, a naptáradat (az általad bejelentett bulik elmaradnak), az emlékeztetőidet, az ivós játékaidat, a buli-összesítéseidet és a szavazataidat minden buliból, a chat-üzeneteidet, a barátságaidat és a barátkéréseidet. A kocsmáidból kilépsz: ahol alapító vagy, a kocsmát a legrégebbi tag kapja meg; ahol te vagy az utolsó tag, a kocsma törlődik. Ezt nem lehet visszavonni." }),
           el("label", { class: "lbl", for: "delPw", text: "A jelszavad a megerősítéshez" }), pw, btn, msg,
           el("button", { type: "button", class: "btn secondary wide", onclick: closeSheet }, "Mégse")));
         break;
@@ -4120,12 +5878,14 @@
     updateLock();
     renderSheet();
     try { (focus || close).focus({ preventScroll: true }); } catch (e) {}
+    navSync();
   }
   function closeSheet() {
     if (!S.sheet) return;
     S.sheet = null;
     $("#sheetRoot").replaceChildren();
     updateLock();
+    navSync();
   }
   function confirmSheet(text, lbl, action) { openSheet({ type: "confirm", text, label: lbl, action }); }
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.sheet) closeSheet(); });
@@ -4650,8 +6410,8 @@
   function consentView() {
     const sec = el("section", { class: "onboard" });
     sec.append(el("h2", { class: "hero cond", text: "Feltételek" }));
-    sec.append(el("p", { class: "lead", text: "Frissült az app: az ivós játékaidat már megoszthatod a többiekkel, és bővültek a Felhasználási feltételek (az ivós játékokról). Mielőtt folytatod, kérjük, olvasd el a frissített adatkezelési tájékoztatót és a Felhasználási feltételeket, fogadd el a feltételeket, és járulj hozzá az adataid kezeléséhez." }));
-    sec.append(el("p", { class: "note", text: "Röviden: az app a felhasználónevedet és a napi naplódat (a felírt italaidat) tárolja. A napi naplód részleteit és a barátlistádat csak te látod; a statisztikádat, a bulikon felírt italaidat, a pontjaidat, a rólad szóló szavazatokat és a megosztott ivós játékaidat a többi felhasználó is látja, a kocsmád chatjét, tagjait és a havi ranglistát (benne a megszavazott hányásaid számát) pedig a kocsma tagjai. Nem adjuk el és nem adjuk át senkinek. A fiókodat bármikor törölheted a Profil fülön." }));
+    sec.append(el("p", { class: "lead", text: "Frissült az app: megjött a Naptár. Felvehetsz saját eseményeket, bármennyire előre bejelenthetsz bulikat kezdési időponttal és helyszínnel (a kocsmádban is), a barátaidat egy koppintással meghívhatod rájuk, a bulit a Google vagy az Apple Naptáradba is elmentheted, kérhetsz emlékeztetőt a kezdés előtt, és ha szeretnéd, a Google Naptáradból is átvehetsz eseményeket. Mielőtt folytatod, kérjük, olvasd el a frissített adatkezelési tájékoztatót és a Felhasználási feltételeket, fogadd el a feltételeket, és járulj hozzá az adataid kezeléséhez." }));
+    sec.append(el("p", { class: "note", text: "Röviden: az app a felhasználónevedet, a napi naplódat (a felírt italaidat) és a naptáradat tárolja. A napi naplód részleteit, a naptáradat és a barátlistádat csak te látod; a statisztikádat, a bulikon felírt italaidat, a pontjaidat, a rólad szóló szavazatokat és a megosztott ivós játékaidat a többi felhasználó is látja, a kocsmád chatjét, tagjait, a havi ranglistát (benne a megszavazott hányásaid számát), a kocsmában bejelentett bulikat és azt, hogy jössz-e, pedig a kocsma tagjai; a bulimeghívót az, aki küldte. A Google Naptáradhoz csak akkor fér hozzá az app, ha te kéred, és csak olvasásra. Nem adjuk el és nem adjuk át senkinek. A fiókodat bármikor törölheted a Profil fülön." }));
     const cons = consentBoxes();
     const msg = el("p", { class: "msg", role: "status" });
     const btn = el("button", { type: "button", class: "btn big wide" }, "Elfogadom és folytatom");
@@ -4680,28 +6440,41 @@
         "A saját ivós játékaidat (név, létszám, eszközök, leírás), ha felveszel ilyet, és hogy megosztod-e őket a többiekkel.",
         "A barátaidat és a barátkéréseket (ki kit jelölt barátnak, és mikor), valamint a barátaidtól kapott kocsma-meghívókat.",
         "A kocsmáidat: a kocsma nevét, profilképét, meghívókódját és alapítóját, a tagokat és a belépésük idejét, a kocsmás buli kódját és napját, a kocsma chatjébe írt üzeneteidet (a szöveget és az időpontot), valamint a tagságodnál a havi ranglistához, hogy melyik hónapban hány hányásodat szavazták meg a bulijaid résztvevői.",
+        "A naptáradat: a saját eseményeidet (megnevezés, első és utolsó nap, időpont, helyszín, megjegyzés), a Google Naptáradból általad kiválasztott eseményeket (csak a címüket, a napjukat és az időpontjukat), és azokat a bejelentett bulikat, amelyekre jelezted, hogy jössz.",
+        "Az általad előre bejelentett bulikat: a buli nevét, az első és az utolsó napját, a kezdési időpontját (ha nem adtad meg, reggel 6:00), a helyszínét (ha megadtad), hogy te jelentetted be, és ha egy kocsmában jelentetted be, a kocsmát; a kocsmás bejelentéseknél azt is, hogy a tagok közül ki jelezte, hogy jön.",
+        "A bulimeghívókat: ha egy barátod meghív egy bejelentett bulira, a meghívó (a buli neve, napjai, kezdési időpontja, helyszíne, és hogy ki hívott) a te fiókodnál tárolódik, amíg nem válaszolsz rá, vagy amíg a buli el nem múlik.",
+        "Ha bekapcsolod az emlékeztetőt: a telefonod értesítési azonosítóját (ezt a Google Firebase Cloud Messaging adja, ezzel lehet a telefonodra értesítést küldeni), hogy hány perccel a kezdés előtt kérsz értesítést, és azoknak a bejelentett buliknak a nevét, helyszínét és kezdési idejét, amelyekre jössz, valamint hogy melyikről küldtünk már értesítést.",
         "A saját italneveidet, és hogy kategóriánként melyik fajtát választottad utoljára (ezt írja fel a +1 gomb).",
         "Azoknak a buliknak a kódját, amelyekben részt vettél. Ezt csak te látod, és azért tároljuk, hogy a fiókod törlésekor minden buliból törölhessük az adataidat.",
         "Azoknak a kocsmáknak az azonosítóját, amelyeknek tagja vagy vagy voltál. Ezt csak te látod, és azért tároljuk, hogy a fiókod törlésekor minden kocsmából törölhessük az üzeneteidet és a tagságodat.",
         "A hozzájárulásod és a Felhasználási feltételek elfogadásának időpontját.",
-        "A telefonodon, a böngésző tárhelyén a mértékegység és a megjelenés (világos, sötét vagy automatikus) beállítását, a korábbi bulijaid listáját, a legutóbb választott kocsmát, hogy a chatben meddig olvastál, a bulijaidból számolt hányásszámot, és hogy azt melyik kocsmádba írtuk már be, a tulajdonos legutóbbi nullázásának idejét, valamint hogy mely korábbi kocsmáidat ellenőrizte már az app."),
+        "A telefonodon, a böngésző tárhelyén a mértékegység és a megjelenés (világos, sötét vagy automatikus) beállítását, a korábbi bulijaid listáját, a legutóbb választott kocsmát, hogy a chatben meddig olvastál, a bulijaidból számolt hányásszámot, és hogy azt melyik kocsmádba írtuk már be, a tulajdonos legutóbbi nullázásának idejét, hogy mely korábbi kocsmáidat ellenőrizte már az app, hogy melyik napon indította el az app a bejelentett bulidat, hogy a kocsmáid bejelentett bulijai közül meddig láttad az újakat, és ha bekapcsoltad az emlékeztetőt, ennek a telefonnak az értesítési azonosítóját (annak lenyomatát)."),
+      h("Emlékeztetők"),
+      para("Az emlékeztető alapból ki van kapcsolva; telefononként kapcsolhatod be (Profil, Beállítások, vagy a buli lapján), és a telefon engedélyt kér az értesítésekhez. Ilyenkor a telefonod értesítési azonosítót kap a Google Firebase Cloud Messaging szolgáltatásától, és az app a fent felsorolt adatokat a szerveren tárolja. Az értesítéseket egy ütemezett program küldi ki, amely az adatkezelő GitHub-fiókjában fut (GitHub Actions, a GitHub Inc. szolgáltatása); a program a küldéshez beolvassa az emlékeztetőt, a buli bejelentését, azt, hogy jössz-e még, és a telefonod azonosítóját, és ezeket a Google-nek adja át az értesítés kézbesítéséhez. A program az adatokat nem menti el máshová."),
+      para("Ha kikapcsolod az emlékeztetőt vagy kijelentkezel, a telefonod azonosítója törlődik; ha a fiókodhoz már egy telefonon sincs bekapcsolva, az emlékeztetőid is. A már elkezdődött bulik emlékeztetőit a program egy napon belül törli. Az értesítés szövege (a buli neve, kezdése és helyszíne) a telefonod értesítései között jelenik meg, ezért a zárolt képernyőn is látszhat."),
+      h("Google Naptár, Apple Naptár, térkép"),
+      para("A bejelentett bulik lapján a „Google Naptárba” gomb a Google Naptár oldalát nyitja meg a buli nevével, kezdésével, napjaival, helyszínével és a meghívó linkjével kitöltve. Ezeket az adatokat így a Google megkapja (erre a Google adatvédelmi szabályai vonatkoznak); a Google Naptáradba csak akkor kerül, ha ott te elmented. Ehhez az app nem kér hozzáférést a Google-fiókodhoz."),
+      para("Az „Apple Naptárba (.ics)” gomb ugyanezekből az adatokból naptárfájlt készít a telefonodon, és oda menti; a fájl nem megy át semmilyen szerveren, és csak akkor kerül a naptáradba, ha ott te hozzáadod."),
+      para("A helyszín melletti „Megnyitás a térképen” link a Google Térképet nyitja meg a helyszín szövegével; ilyenkor a helyszín szövegét a Google megkapja (erre a Google adatvédelmi szabályai vonatkoznak). A tartózkodási helyedet az app nem kéri és nem kezeli."),
+      para("Ha a Naptár fülön a Google Naptár importálását választod, a Google bejelentkezési ablakában te adsz az appnak csak olvasási hozzáférést a naptáraidhoz (Google Identity Services). Az app ezzel a hozzáféréssel, közvetlenül a telefonodról lekéri az eseményeidet az elmúlt 30 napból és a következő fél évből, és megmutatja őket; csak azokat menti el a naptáradba, amelyeket kiválasztasz, és azoknak is csak a címét, a napját és az időpontját (a leírásukat, a helyszínüket és a résztvevőiket nem). A hozzáférést (a Google által adott, legfeljebb egy óráig érvényes kulcsot) nem mentjük el, csak a telefon memóriájában van, amíg az app nyitva van. A hozzáférést az appban vagy a Google-fiókodban (myaccount.google.com) bármikor visszavonhatod. Ehhez a Google megkapja a bejelentkezésedhez szükséges adatokat; erre a Google adatvédelmi szabályai vonatkoznak."),
       h("Mire használjuk?"),
       para("Kizárólag az app működéséhez: hogy a napi napló, a számlálók, a statisztika, a grafikon, a verseny, a barátok, a kocsmák, a chat és a havi ranglista működjön, és a buli résztvevői lássák egymás italait. Az e-mail-címet csak a jelszó visszaállításához és a cím megerősítéséhez használjuk. Nincs reklám, az adataidat nem adjuk el és nem adjuk át senkinek, és más célra nem használjuk."),
       h("Mi a jogalap?"),
       para("A hozzájárulásod (GDPR 6. cikk (1) bekezdés a) pont). Mivel az italfogyasztásra vonatkozó adatok egészségügyi jellegűnek is tekinthetők, ezekhez kifejezett hozzájárulást kérünk (GDPR 9. cikk (2) bekezdés a) pont). A hozzájárulásodat bármikor visszavonhatod a fiókod törlésével; ez nem érinti a korábbi adatkezelés jogszerűségét."),
       h("Ki látja az adataidat?"),
-      para("A napi naplód részleteit (hogy melyik napon pontosan mit ittál, és melyik napod melyik bulihoz tartozik), a saját italneveidet, a meg nem osztott ivós játékaidat és a barátlistádat csak te látod. Egy barátkérést a küldője és a címzettje lát; ha egy barátodat meghívod egy kocsmába, ő látja a meghívót (a kocsma nevét, képét és meghívókódját)."),
+      para("A napi naplód részleteit (hogy melyik napon pontosan mit ittál, és melyik napod melyik bulihoz tartozik), a naptáradat, a saját italneveidet, a meg nem osztott ivós játékaidat és a barátlistádat csak te látod. Egy barátkérést a küldője és a címzettje lát; ha egy barátodat meghívod egy kocsmába, ő látja a meghívót (a kocsma nevét, képét és meghívókódját)."),
       para("A többi bejelentkezett felhasználó látja a felhasználónevedet, a statisztikádat (kategóriánként: éves, összesített és napi bontásban) és a grafikonodat. Egy bulin a résztvevők látják a buliba rendelt napjaid összesítését fajtánként, a legutóbbi italaidat az időpontjukkal, a pontjaidat és a rólad szóló szavazatokat. Egy buli adatait az láthatja, akinek van fiókja és ismeri a buli kódját. Az ivós játékaid közül azokat, amelyeket megosztasz, minden bejelentkezett felhasználó látja a felhasználóneveddel együtt. Az e-mail-címedet és a jelszavadat senki más nem látja."),
+      para("Egy előre bejelentett buli nevét, napjait, kezdési időpontját, helyszínét és bejelentőjét az láthatja, akinek van fiókja és ismeri a buli kódját (például megkapta a meghívó linket). Ha egy kocsmában jelented be, a kocsma tagjai látják, és azt is, hogy a tagok közül ki jelezte, hogy jön; ha egy kocsmás bulira jelzed, hogy jössz, ezt a kocsma tagjai látják. Egy bulimeghívót a címzettje és a küldője lát; ha a meghívott elfogadja vagy elutasítja, a meghívó törlődik."),
       para("Egy kocsma nevét, profilképét és tagjainak listáját az láthatja, akinek van fiókja és megvan a kocsma meghívókódja vagy meghívó linkje. A kocsma chatjét, a tagok belépési idejét, az alapítót, a meghívókódot és a kocsmás bulit csak a kocsma tagjai látják. A havi ranglistán a kocsma tagjai a havi pontjaidat, italaid számát és azt is látják, hogy abban a hónapban hány hányásodat szavazták meg a bulijaid résztvevői. Az italok a statisztikádból számolódnak, amelyet a többi felhasználó egyébként is lát; a hányások számát a telefonod számolja ki a bulijaid szavazataiból (ugyanazzal a szabállyal, mint a buli versenyében), és beírja a kocsmáidba."),
-      para("Adatfeldolgozó a Google (Firebase szolgáltatás). Az adatbázis európai szervereken van; a bejelentkezési adatokat a Google az EU–USA adatvédelmi keretrendszer és szerződéses garanciák alapján az Egyesült Államokban is kezelheti. Az oldal betöltésekor a GitHub (a tárhely) és a Google (betűtípusok, Firebase) a működéshez szükséges technikai adatokat, például az IP-címedet is megkapja."),
+      para("Adatfeldolgozó a Google (Firebase szolgáltatás, az emlékeztetőknél a Firebase Cloud Messaging is) és az emlékeztetők kiküldésénél a GitHub (GitHub Actions). Az adatbázis európai szervereken van; a bejelentkezési adatokat a Google az EU–USA adatvédelmi keretrendszer és szerződéses garanciák alapján az Egyesült Államokban is kezelheti. Az oldal betöltésekor a GitHub (a tárhely) és a Google (betűtípusok, Firebase) a működéshez szükséges technikai adatokat, például az IP-címedet is megkapja."),
       h("A tulajdonos jogosultságai"),
-      para("Az app tulajdonosa (az adatkezelő) a visszaélések kezelése és a hibák javítása érdekében átnevezhet felhasználókat, javíthatja vagy nullázhatja a buli-számlálókat (ilyenkor a buliba rendelt napjaidat is), mindenkinél egyszerre nullázhatja a fogyasztást (a napi naplóban felírt italokat, a statisztikát, a buli-összesítéseket és a hányás-szavazatokat), törölhet szavazatokat, bulikat és felhasználói adatokat, és letilthat fiókokat. Ehhez a saját fiókjával, a jelszava újbóli megadása után fér hozzá, és minden ilyen műveletet naplózunk. Ugyanígy kocsmákat törölhet, tagot távolíthat el egy kocsmából, chat-üzeneteket és megosztott ivós játékokat törölhet. Ehhez a tulajdonos a bulik és a kocsmáid listáját, a barátlistádat, a hozzájárulásod időpontját, a napi naplódat, valamint a kocsmák adatait és üzeneteit is láthatja. A tulajdonos a Firebase kezelőfelületén keresztül is hozzáfér az adatokhoz."),
+      para("Az app tulajdonosa (az adatkezelő) a visszaélések kezelése és a hibák javítása érdekében átnevezhet felhasználókat, javíthatja vagy nullázhatja a buli-számlálókat (ilyenkor a buliba rendelt napjaidat is), mindenkinél egyszerre nullázhatja a fogyasztást (a napi naplóban felírt italokat, a statisztikát, a buli-összesítéseket és a hányás-szavazatokat), törölhet szavazatokat, bulikat és felhasználói adatokat, és letilthat fiókokat. Ehhez a saját fiókjával, a jelszava újbóli megadása után fér hozzá, és minden ilyen műveletet naplózunk. Ugyanígy kocsmákat törölhet, tagot távolíthat el egy kocsmából, chat-üzeneteket és megosztott ivós játékokat törölhet. Ehhez a tulajdonos a bulik és a kocsmáid listáját, a barátlistádat, a hozzájárulásod időpontját, a napi naplódat, a naptáradat, valamint a kocsmák adatait, bejelentett bulijait és üzeneteit is láthatja. A tulajdonos a Firebase kezelőfelületén keresztül is hozzáfér az adatokhoz."),
       h("Meddig tároljuk?"),
-      para("Amíg a fiókod létezik. A chat-üzeneteket addig tároljuk, amíg a szerzőjük, a kocsma alapítója vagy a tulajdonos nem törli őket, vagy amíg a kocsma meg nem szűnik; ha kilépsz egy kocsmából, az üzeneteid ott maradnak. Ha törlöd a fiókodat, a profilod, a felhasználóneved, a statisztikád, a napi naplód, az ivós játékaid, a barátságaid és a barátkéréseid, minden chat-üzeneted, valamint a buli-összesítéseid és a szavazataid minden olyan buliból azonnal törlődnek, amelyről az app tud (amelyet bármelyik eszközödön megnyitottál ezzel a fiókkal, vagy amelyhez napot rendeltél). A kocsmáidból kilépsz: ahol alapító vagy, a kocsmát a legrégebbi tag kapja meg; ahol te vagy az utolsó tag, a kocsma minden adatával törlődik. Ha egy régebbi buliban mégis maradna adatod, például egy azóta nem használt telefonról, az adatkezelő kérésre törli. A mások által rólad leadott szavazatokban csak egy azonosító marad, ami már senkihez sem köthető. A bulik neve a bulihoz tartozik, ezért az megmarad."),
+      para("Amíg a fiókod létezik. A naptári eseményeidet addig, amíg nem törlöd őket; a bejelentett bulit a bejelentője lemondhatja, a kocsmás bejelentést a kocsma alapítója is törölheti. A chat-üzeneteket addig tároljuk, amíg a szerzőjük, a kocsma alapítója vagy a tulajdonos nem törli őket, vagy amíg a kocsma meg nem szűnik; ha kilépsz egy kocsmából, az üzeneteid ott maradnak. Ha törlöd a fiókodat, a profilod, a felhasználóneved, a statisztikád, a napi naplód, a naptárad, az ivós játékaid, a barátságaid és a barátkéréseid, minden chat-üzeneted, az általad bejelentett bulik bejelentése (ezek elmaradnak), a „jövök” jelzéseid, a neked küldött és az általad küldött, még meg nem válaszolt bulimeghívók, az emlékeztetőid és a telefonjaid értesítési azonosítói, valamint a buli-összesítéseid és a szavazataid minden olyan buliból azonnal törlődnek, amelyről az app tud (amelyet bármelyik eszközödön megnyitottál ezzel a fiókkal, vagy amelyhez napot rendeltél). A kocsmáidból kilépsz: ahol alapító vagy, a kocsmát a legrégebbi tag kapja meg; ahol te vagy az utolsó tag, a kocsma minden adatával törlődik. Ha egy régebbi buliban mégis maradna adatod, például egy azóta nem használt telefonról, az adatkezelő kérésre törli. A mások által rólad leadott szavazatokban csak egy azonosító marad, ami már senkihez sem köthető. A bulik neve a bulihoz tartozik, ezért az megmarad."),
       h("Milyen jogaid vannak?"),
       para("Jogod van hozzáférni az adataidhoz (ezek nagy részét az appban látod), helyesbíteni őket (a napi naplód bármelyik napja és a felhasználóneved az appban módosítható), törölni őket (Profil, Fiókom törlése), kérni az adataid másolatát, és visszavonni a hozzájárulásodat. Kérésekkel az adatkezelőhöz fordulhatsz a fenti elérhetőségen. Panaszt a Nemzeti Adatvédelmi és Információszabadság Hatóságnál tehetsz (NAIH, 1055 Budapest, Falk Miksa utca 9–11., www.naih.hu)."),
       h("Új funkciók"),
-      para("Az appba később új funkciók kerülhetnek (például naptár, térkép). Ha egy új funkció új adatot kezelne, előbb frissítjük ezt a tájékoztatót, és újra kérjük a hozzájárulásodat."),
+      para("Az appba később új funkciók kerülhetnek (például térkép). Ha egy új funkció új adatot kezelne, előbb frissítjük ezt a tájékoztatót, és újra kérjük a hozzájárulásodat."),
       h("Korhatár"),
       para("Az appot csak 18. életévüket betöltött személyek használhatják."),
       h("Felhasználási feltételek"),
@@ -4725,7 +6498,7 @@
       h("4. Az app nem orvosi és nem mérőeszköz"),
       para("Az appban megjelenő mennyiségek (például egy rövid 4 cl, egy sör 5 dl) becslések, a felhasználók által beírt adatokon alapulnak, és eltérhetnek a valóságtól. Az app nem méri és nem becsüli a véralkoholszintet, nem nyújt orvosi tanácsot, és nem alkalmas annak megítélésére, hogy valaki vezethet-e, dolgozhat-e, vagy hogy egészségügyi szempontból mennyi alkohol biztonságos számára."),
       h("5. Ivós játékok és a felhasználók által beírt tartalom"),
-      para("Az appban kétféle ivós játék van: az app saját játékai, és azok, amelyeket a felhasználók készítenek (és megoszthatnak egymással). A felhasználók által készített ivós játékokat az üzemeltető nem ellenőrzi és nem ajánlja. Az üzemeltető egyik ivós játékért sem vállal felelősséget, sem az app saját játékaiért, sem a felhasználók által készítettekért, és az ezekből eredő károkért vagy személyi sérülésekért sem, a 7. pontban leírt keretek között. Minden játékot mindenki a saját felelősségére játszik; tartsátok be a jogszabályokat és a helyszín szabályait, és vegyétek figyelembe egymás egészségét és határait. Mindenki maga felel azért, amit az appba beír (italok, nevek, szavazatok, játékok, kocsmák és chat-üzenetek). Tilos jogsértő, mások jogait vagy jó hírnevét sértő, illetve bántó tartalmat beírni. Az üzemeltető az ilyen tartalmat eltávolíthatja, a fiókot letilthatja."),
+      para("Az appban kétféle ivós játék van: az app saját játékai, és azok, amelyeket a felhasználók készítenek (és megoszthatnak egymással). A felhasználók által készített ivós játékokat az üzemeltető nem ellenőrzi és nem ajánlja. Az üzemeltető egyik ivós játékért sem vállal felelősséget, sem az app saját játékaiért, sem a felhasználók által készítettekért, és az ezekből eredő károkért vagy személyi sérülésekért sem, a 7. pontban leírt keretek között. Minden játékot mindenki a saját felelősségére játszik; tartsátok be a jogszabályokat és a helyszín szabályait, és vegyétek figyelembe egymás egészségét és határait. Mindenki maga felel azért, amit az appba beír (italok, nevek, szavazatok, játékok, kocsmák, chat-üzenetek, naptári események és bejelentett bulik). Tilos jogsértő, mások jogait vagy jó hírnevét sértő, illetve bántó tartalmat beírni. Az üzemeltető az ilyen tartalmat eltávolíthatja, a fiókot letilthatja."),
       h("6. Az app „ahogy van” működik"),
       para("Az app egy baráti társaság szabadidős, ingyenes fejlesztése. Az üzemeltető nem vállal kötelezettséget és nem ad garanciát arra, hogy az app hibátlanul vagy megszakítás nélkül működik, hogy az adatok pontosak, teljesek vagy mindig elérhetők, illetve hogy nem vesznek el. Az üzemeltető az appot bármikor módosíthatja, szüneteltetheti vagy megszüntetheti. Az app külső szolgáltatásokat használ (Google Firebase, GitHub); ezek működéséért az üzemeltető nem felel."),
       h("7. A felelősség kizárása"),
@@ -5053,6 +6826,15 @@
     if (S.phase === "ready") renderAll();
   });
   window.addEventListener("appinstalled", () => { S.installPrompt = null; if (S.phase === "ready") renderAll(); });
+  // Értesítésre koppintva a már nyitott app a service workertől kapja meg a buli kódját.
+  if ("serviceWorker" in navigator) {
+    try {
+      navigator.serviceWorker.addEventListener("message", (e) => {
+        const d = e && e.data;
+        if (d && d.type === "masnaplo-open" && typeof d.code === "string") openFromPush(d.code);
+      });
+    } catch (e) {}
+  }
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     window.addEventListener("load", () => { navigator.serviceWorker.register("sw.js").catch(() => {}); });
   }
@@ -5124,6 +6906,7 @@
     if (S.phase !== "ready" || document.hidden) return;
     if (!S.migrationDone && !S.migrating) runMigration();
     renderAll();
+    autoStartPlans();
   }, 30000);
   renderAll();
   if (window.strigulaPending) window.strigulaStart(window.strigulaPending[0], window.strigulaPending[1]);
